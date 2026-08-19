@@ -51,6 +51,20 @@ class BuilderArgs(Protocol):
     semantic_mask_path: str
     semantic_mask_smoothness: float
     prototype_background_logit: float | None
+    use_wavelet_prototype: bool
+    wavelet_prototype_path: str
+    wavelet_roi_size: int
+    wavelet_gate_beta: float
+    wavelet_gate_min: float
+    wavelet_fusion_alpha: float
+    wavelet_threshold_lo: float
+    wavelet_threshold_hi: float
+    wavelet_threshold_lo_n: int
+    wavelet_threshold_hi_n: int
+    wavelet_max_protos_per_class: int
+    wavelet_warmup_epochs: int
+    wavelet_min_protos_for_gate: int
+    wavelet_gate_topk: int
     projector_scale: list[str]
     hidden_dim: int
     patch_size: int

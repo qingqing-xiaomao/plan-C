@@ -40,6 +40,15 @@ from rfdetr.prototypes.learner import PrototypeLearner
 from rfdetr.prototypes.saliency import build_semantic_mask_json, compute_channel_saliency, save_semantic_mask_json
 from rfdetr.prototypes.semantic_mask import SemanticMask
 from rfdetr.prototypes.sinkhorn import mask_sinkhorn, sinkhorn
+from rfdetr.prototypes.wavelet import (
+    WaveletPrototypeLibrary,
+    adaptive_threshold,
+    apply_gate_logits,
+    batch_box_descriptors,
+    box_descriptors,
+    haar_2d,
+    multiplicative_gate,
+)
 
 __all__ = [
     "ClusterResult",
@@ -47,13 +56,20 @@ __all__ = [
     "PrototypeClassifier",
     "PrototypeLearner",
     "SemanticMask",
+    "WaveletPrototypeLibrary",
+    "adaptive_threshold",
+    "apply_gate_logits",
+    "batch_box_descriptors",
+    "box_descriptors",
     "build_feature_extractor",
     "build_semantic_mask_json",
     "cluster_tokens",
     "compute_channel_saliency",
     "extract_instance_features",
+    "haar_2d",
     "load_prototypes",
     "mask_sinkhorn",
+    "multiplicative_gate",
     "save_prototypes",
     "save_semantic_mask_json",
     "sinkhorn",

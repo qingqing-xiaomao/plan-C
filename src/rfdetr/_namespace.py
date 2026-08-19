@@ -62,6 +62,20 @@ _MC_NAMESPACE_FIELDS = {
     "semantic_mask_path",
     "semantic_mask_smoothness",
     "prototype_background_logit",
+    "use_wavelet_prototype",
+    "wavelet_prototype_path",
+    "wavelet_roi_size",
+    "wavelet_gate_beta",
+    "wavelet_gate_min",
+    "wavelet_fusion_alpha",
+    "wavelet_threshold_lo",
+    "wavelet_threshold_hi",
+    "wavelet_threshold_lo_n",
+    "wavelet_threshold_hi_n",
+    "wavelet_max_protos_per_class",
+    "wavelet_warmup_epochs",
+    "wavelet_min_protos_for_gate",
+    "wavelet_gate_topk",
 }
 
 # TrainConfig fields NOT forwarded to the legacy namespace.

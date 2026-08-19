@@ -13,6 +13,10 @@ from rfdetr.training.callbacks.gpu_memory_progress_bar import (
     GPUMemoryRichProgressBar,
     GPUMemoryTQDMProgressBar,
 )
+from rfdetr.training.callbacks.wavelet_prototype import (
+    WaveletGateWarmupCallback,
+    WaveletPrototypeSaveCallback,
+)
 
 __all__ = [
     "BestModelCallback",
@@ -22,4 +26,6 @@ __all__ = [
     "GPUMemoryTQDMProgressBar",
     "RFDETREMACallback",
     "RFDETREarlyStopping",
+    "WaveletGateWarmupCallback",
+    "WaveletPrototypeSaveCallback",
 ]

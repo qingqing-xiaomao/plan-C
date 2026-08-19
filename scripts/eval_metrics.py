@@ -529,6 +529,16 @@ def main() -> None:
     parser.add_argument("--conf", type=float, default=0.25)
     parser.add_argument("--batch_size", type=int, default=1)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--use_wavelet_prototype",
+        action="store_true",
+        help="Enable the wavelet-prototype gate at eval (requires --wavelet_prototype_path).",
+    )
+    parser.add_argument(
+        "--wavelet_prototype_path",
+        default="",
+        help="Path to a trained wavelet_prototypes.pt library (written by train_nano_coco.py).",
+    )
     args = parser.parse_args()
 
     split = args.split
@@ -544,7 +554,14 @@ def main() -> None:
     image_size_map = build_image_size_map(image_dir)
     gt_records = load_yolo_labels(label_dir, image_size_map)
 
-    model = RFDETR.from_checkpoint(args.checkpoint)
+    if args.use_wavelet_prototype:
+        model = RFDETR.from_checkpoint(
+            args.checkpoint,
+            use_wavelet_prototype=True,
+            wavelet_prototype_path=args.wavelet_prototype_path,
+        )
+    else:
+        model = RFDETR.from_checkpoint(args.checkpoint)
     # predict()'s device-move + inference-mode decorators read self.model.device
     # and place the weights there lazily. Point it at the requested device.
     model.model.device = args.device

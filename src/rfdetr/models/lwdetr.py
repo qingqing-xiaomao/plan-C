@@ -25,12 +25,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
+import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
 
 if TYPE_CHECKING:
     from rfdetr.config import ModelConfig, TrainConfig
     from rfdetr.prototypes.classifier import PrototypeClassifier
     from rfdetr.prototypes.semantic_mask import SemanticMask
+    from rfdetr.prototypes.wavelet import WaveletPrototypeLibrary
 
 from rfdetr.models._defaults import MODEL_DEFAULTS, ModelDefaults
 from rfdetr.models._types import BuilderArgs
@@ -141,6 +143,20 @@ class LWDETR(nn.Module):
         semantic_mask_path: str = "",
         semantic_mask_smoothness: float = 2.0,
         prototype_background_logit: float | None = None,
+        use_wavelet_prototype: bool = False,
+        wavelet_prototype_path: str = "",
+        wavelet_roi_size: int = 16,
+        wavelet_gate_beta: float = 4.0,
+        wavelet_gate_min: float = 0.02,
+        wavelet_fusion_alpha: float = 0.8,
+        wavelet_threshold_lo: float = 0.6,
+        wavelet_threshold_hi: float = 0.85,
+        wavelet_threshold_lo_n: int = 3,
+        wavelet_threshold_hi_n: int = 10,
+        wavelet_max_protos_per_class: int = 20,
+        wavelet_warmup_epochs: int = 3,
+        wavelet_min_protos_for_gate: int = 3,
+        wavelet_gate_topk: int = 300,
     ) -> None:
         """Initializes the model.
 
@@ -162,6 +178,35 @@ class LWDETR(nn.Module):
             semantic_mask_smoothness: Sigmoid temperature for the semantic-mask threshold.
             prototype_background_logit: Optional fixed logit for the implicit background slot; when
                 ``None`` the classifier emits no background column and one is zero-padded.
+            use_wavelet_prototype: If ``True``, enable the wavelet-prototype false-alarm
+                branch: a per-class prototype library is built online from GT-box regions
+                (training) and every predicted box is gated by the cosine similarity of its
+                wavelet descriptor against its predicted class's prototypes.
+            wavelet_prototype_path: Path to a serialized wavelet prototype library
+                (written by ``WaveletPrototypeLibrary.save``).  Eval lazily loads it and
+                applies the gate; when empty/missing the gate falls back to the linear head
+                with a one-time warning.
+            wavelet_roi_size: Even side length of the box region sampled before the Haar
+                transform.
+            wavelet_gate_beta: Exponent of the multiplicative gate ``clamp(sim, 0, 1)**beta``.
+            wavelet_gate_min: Lower bound on the gate so no detection is fully zeroed.
+            wavelet_fusion_alpha: EMA weight on the existing prototype during fusion
+                (``alpha * p + (1 - alpha) * v``).
+            wavelet_threshold_lo: Relaxed fusion threshold for young classes.
+            wavelet_threshold_hi: Tightened fusion threshold for mature classes.
+            wavelet_threshold_lo_n: Count below which ``wavelet_threshold_lo`` applies.
+            wavelet_threshold_hi_n: Count above which ``wavelet_threshold_hi`` applies.
+            wavelet_max_protos_per_class: Hard cap on prototypes kept per class.
+            wavelet_warmup_epochs: Number of initial epochs where the gate stays off
+                (the library is still built) to avoid destabilising early training; ``0``
+                disables the warm-up.
+            wavelet_min_protos_for_gate: Minimum prototype count per class before the gate
+                applies to that class; classes below this are gated with ``1.0`` (no-op).
+            wavelet_gate_topk: Number of most-confident queries per image to gate. At eval the
+                model emits ``num_queries`` (== ``topk``) queries so every detection is gated;
+                during group_detr training only the ``topk`` most-confident of the
+                ``num_queries * group_detr`` queries are gated (the source of false alarms),
+                cutting the descriptor computation by roughly ``group_detr``.
         """
         super().__init__()
         self.num_queries = num_queries
@@ -255,6 +300,30 @@ class LWDETR(nn.Module):
         self._semantic_mask_module: SemanticMask | None = None
         self._prototype_warned = False
 
+        # Optional wavelet-prototype false-alarm branch. Held as plain attributes (the library
+        # and its config) plus one non-persistent bool buffer (the epoch warm-up switch), so
+        # ``state_dict()`` stays byte-identical to the linear-head default. The library is
+        # never registered as a submodule/buffer; it is saved to a sidecar file instead.
+        self.use_wavelet_prototype = use_wavelet_prototype
+        self.wavelet_prototype_path = wavelet_prototype_path
+        self.wavelet_roi_size = wavelet_roi_size
+        self.wavelet_gate_beta = wavelet_gate_beta
+        self.wavelet_gate_min = wavelet_gate_min
+        self.wavelet_fusion_alpha = wavelet_fusion_alpha
+        self.wavelet_threshold_lo = wavelet_threshold_lo
+        self.wavelet_threshold_hi = wavelet_threshold_hi
+        self.wavelet_threshold_lo_n = wavelet_threshold_lo_n
+        self.wavelet_threshold_hi_n = wavelet_threshold_hi_n
+        self.wavelet_max_protos_per_class = wavelet_max_protos_per_class
+        self.wavelet_warmup_epochs = wavelet_warmup_epochs
+        self.wavelet_min_protos_for_gate = wavelet_min_protos_for_gate
+        self.wavelet_gate_topk = wavelet_gate_topk
+        self._wavelet_library: WaveletPrototypeLibrary | None = None
+        self._wavelet_warned = False
+        # Default on so eval always gates; a training callback turns it off during warm-up.
+        # ``persistent=False`` keeps the buffer out of ``state_dict()``.
+        self.register_buffer("_wavelet_gate_enabled", torch.tensor(True), persistent=False)
+
         self._export = False
 
     def reinitialize_detection_head(self, num_classes: int) -> None:
@@ -280,6 +349,8 @@ class LWDETR(nn.Module):
         # The cached prototype classifier was validated against the old head width; rebuild lazily.
         self._prototype_classifier = None
         self._semantic_mask_module = None
+        # The wavelet library class count derives from the head width; rebuild lazily too.
+        self._wavelet_library = None
 
     def _build_prototype_classifier(self) -> None:
         """Load, validate and cache the prototype classifier and optional semantic mask.
@@ -375,6 +446,144 @@ class LWDETR(nn.Module):
         if logits.shape[-1] < num_out:
             logits = torch.cat([logits, logits.new_zeros((*logits.shape[:-1], num_out - logits.shape[-1]))], dim=-1)
         return logits
+
+    def _update_wavelet_library(self, wavelet_feature: Tensor, targets: list[dict[str, Tensor]]) -> None:
+        """Build the online wavelet prototype library from GT box regions (detached).
+
+        Lazily instantiates :class:`WaveletPrototypeLibrary` sized to the head's foreground
+        class count and accumulates one wavelet descriptor per GT box.  Runs under ``no_grad``
+        so the library never carries gradients.
+
+        Args:
+            wavelet_feature: Stride-8 wavelet branch feature map of shape ``(B, C, H, W)``.
+            targets: Per-image target dicts with normalized ``boxes`` (cxcywh) and int64
+                ``labels``.
+        """
+        # Method-local import: the prototypes package imports back into ``_namespace`` and would
+        # otherwise create a circular import at module load time.
+        from rfdetr.prototypes.wavelet import WaveletPrototypeLibrary, box_descriptors
+
+        if self._wavelet_library is None:
+            # Create the library on the wavelet feature's device/dtype so gate scoring and the
+            # logit adjustment never cross devices during GPU training/eval.
+            self._wavelet_library = WaveletPrototypeLibrary(
+                num_classes=self.class_embed.out_features - 1,
+                descriptor_dim=4 * wavelet_feature.shape[1],
+                max_prototypes_per_class=self.wavelet_max_protos_per_class,
+                fusion_alpha=self.wavelet_fusion_alpha,
+                threshold_lo=self.wavelet_threshold_lo,
+                threshold_hi=self.wavelet_threshold_hi,
+                threshold_lo_n=self.wavelet_threshold_lo_n,
+                threshold_hi_n=self.wavelet_threshold_hi_n,
+            ).to(device=wavelet_feature.device, dtype=wavelet_feature.dtype)
+        with torch.no_grad():
+            for i, target in enumerate(targets):
+                boxes = target["boxes"]
+                labels = target["labels"]
+                if boxes.numel() == 0:
+                    continue
+                descriptors = box_descriptors(wavelet_feature[i], boxes, self.wavelet_roi_size)
+                self._wavelet_library.update_from_descriptors(descriptors, labels)
+
+    def _load_wavelet_library(self) -> None:
+        """Lazily load the wavelet prototype library for eval.
+
+        Warns once and skips gating when ``wavelet_prototype_path`` is unset or missing
+        (mirrors the prototype-head fallback in :meth:`_prototype_classify`).
+
+        Raises:
+            ValueError: If the loaded library's class count or descriptor dimensionality does
+                not match the detection head.
+        """
+        from rfdetr.prototypes.wavelet import WaveletPrototypeLibrary
+
+        if self._wavelet_library is not None or not self.use_wavelet_prototype:
+            return
+        if not self.wavelet_prototype_path or not Path(self.wavelet_prototype_path).is_file():
+            if not self._wavelet_warned:
+                logger.warning(
+                    "use_wavelet_prototype=True but wavelet_prototype_path %r is missing/empty; "
+                    "skipping the wavelet gate.",
+                    self.wavelet_prototype_path,
+                )
+                self._wavelet_warned = True
+            return
+        library = WaveletPrototypeLibrary.load(self.wavelet_prototype_path)
+        if library.num_classes != self.class_embed.out_features - 1:
+            raise ValueError(
+                f"wavelet prototype library {self.wavelet_prototype_path!r} has {library.num_classes} "
+                f"classes, but the detection head expects {self.class_embed.out_features - 1}."
+            )
+        expected_dim = 4 * self.transformer.d_model  # wavelet branch samples hidden_dim channels
+        if library.descriptor_dim != expected_dim:
+            raise ValueError(
+                f"wavelet prototype library {self.wavelet_prototype_path!r} has descriptor_dim "
+                f"{library.descriptor_dim}, but this model's wavelet branch produces {expected_dim} "
+                f"(4 x hidden_dim); it was likely built from a different model variant."
+            )
+        device = next(self.parameters()).device
+        dtype = next(self.parameters()).dtype
+        self._wavelet_library = library.to(device=device, dtype=dtype)
+
+    def _apply_wavelet_gate(self, outputs_class: Tensor, outputs_coord: Tensor, wavelet_feature: Tensor) -> Tensor:
+        """Apply the multiplicative wavelet gate to every decoder layer (detached).
+
+        Skips entirely during the warm-up epochs (``_wavelet_gate_enabled`` off).  For each
+        decoder layer, the predicted box of every query is sampled on the stride-8 wavelet
+        feature, scored against the predicted class's prototypes, and the class logit is
+        adjusted by ``log(gate)``.  Only the descriptor/gate computation runs under ``no_grad``
+        (hard adjustment): the returned logits keep the linear head's gradient so the detection
+        head still trains on the adjusted scores.
+
+        Args:
+            outputs_class: Decoder class logits of shape ``(L, B, Q, C)``.
+            outputs_coord: Decoder box coordinates (normalized cxcywh) of shape ``(L, B, Q, 4)``.
+            wavelet_feature: Stride-8 wavelet branch feature map of shape ``(B, C, H, W)``.
+
+        Returns:
+            Gated class logits with the same shape as ``outputs_class``.
+        """
+        from rfdetr.prototypes.wavelet import apply_gate_logits, batch_box_descriptors, multiplicative_gate
+
+        if not bool(self._wavelet_gate_enabled):
+            return outputs_class
+        if self._wavelet_library is None:
+            self._load_wavelet_library()
+            if self._wavelet_library is None:
+                return outputs_class
+        library = self._wavelet_library
+        gated: list[Tensor] = []
+        for layer in range(outputs_class.shape[0]):
+            logits_layer = outputs_class[layer]
+            boxes_layer = outputs_coord[layer]
+            class_ids = logits_layer.detach().argmax(dim=-1)  # (B, Q)
+            # Gate only the top-K most-confident queries per image — the predictions that would
+            # become detections (and the source of false alarms). Low-confidence queries are
+            # background noise; skipping them cuts the descriptor computation by roughly
+            # ``group_detr`` during training. At eval ``num_queries == topk`` so every query is
+            # gated and inference behaviour is identical to gating all queries.
+            topk = min(self.wavelet_gate_topk, logits_layer.shape[1])
+            top_idx = torch.topk(logits_layer.max(dim=-1).values, topk, dim=-1).indices  # (B, topk)
+            boxes_top = boxes_layer.gather(1, top_idx.unsqueeze(-1).expand(-1, -1, 4))
+            class_ids_top = class_ids.gather(1, top_idx)
+            with torch.no_grad():
+                descriptors = batch_box_descriptors(wavelet_feature, boxes_top, self.wavelet_roi_size)
+                sim = library.score(descriptors, class_ids_top)
+                gates_top = multiplicative_gate(sim, self.wavelet_gate_beta, self.wavelet_gate_min)
+                gates_top = gates_top.to(device=logits_layer.device, dtype=logits_layer.dtype)
+                # Per-class maturity guard: classes below the minimum prototype count are not
+                # gated (gate forced to 1.0), matching the "counts > 3 before gating" intent.
+                below_min = library.counts.to(class_ids_top.device)[class_ids_top.clamp(0, library.counts.numel() - 1)]
+                below_min = below_min < self.wavelet_min_protos_for_gate
+                gates_top = torch.where(below_min, torch.ones_like(gates_top), gates_top)
+            # Scatter the top-K gates back into a full per-query gate tensor (1.0 elsewhere is
+            # a no-op in log space).
+            full_gates = torch.ones_like(class_ids, dtype=gates_top.dtype, device=gates_top.device)
+            full_gates.scatter_(1, top_idx, gates_top)
+            # Applied OUTSIDE no_grad so the logits path stays differentiable (the gate itself
+            # is detached; only the logit column offset is a hard, non-differentiable shift).
+            gated.append(apply_gate_logits(logits_layer, class_ids, full_gates))
+        return torch.stack(gated, dim=0)
 
     @staticmethod
     def _create_kp_active_mask(num_keypoints_per_class: list[int]) -> Tensor:
@@ -605,6 +814,16 @@ class LWDETR(nn.Module):
             samples = nested_tensor_from_tensor_list(samples)
         features, poss, cross_attn_features = self.backbone(samples)
 
+        # Wavelet-prototype branch: a deterministic stride-8 map derived from the decoder's
+        # first projector level (P4 for Nano) via 2x bilinear upsampling. It feeds only the
+        # wavelet library/gate below — never the decoder cross-attention.
+        if self.use_wavelet_prototype:
+            wavelet_feature = F.interpolate(features[0].tensors, scale_factor=2, mode="bilinear", align_corners=False)
+            if self.training and targets is not None:
+                self._update_wavelet_library(wavelet_feature, targets)
+        else:
+            wavelet_feature = None
+
         srcs = []
         masks = []
         for feat in features:
@@ -689,6 +908,9 @@ class LWDETR(nn.Module):
                 # keypoint class-logit boost only applies to the linear head.
                 if not use_prototype_classifier:
                     outputs_class = outputs_class + self._aggregate_keypoint_class_logits(outputs_keypoints)
+
+            if self.use_wavelet_prototype and wavelet_feature is not None:
+                outputs_class = self._apply_wavelet_gate(outputs_class, outputs_coord, wavelet_feature)
 
             if self.segmentation_head is not None:
                 outputs_masks = seg_head_fwd(features[0].tensors, hs, cast(tuple[int, int], samples.tensors.shape[-2:]))
@@ -982,6 +1204,20 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         semantic_mask_path=getattr(args, "semantic_mask_path", ""),
         semantic_mask_smoothness=getattr(args, "semantic_mask_smoothness", 2.0),
         prototype_background_logit=getattr(args, "prototype_background_logit", None),
+        use_wavelet_prototype=getattr(args, "use_wavelet_prototype", False),
+        wavelet_prototype_path=getattr(args, "wavelet_prototype_path", ""),
+        wavelet_roi_size=getattr(args, "wavelet_roi_size", 16),
+        wavelet_gate_beta=getattr(args, "wavelet_gate_beta", 4.0),
+        wavelet_gate_min=getattr(args, "wavelet_gate_min", 0.02),
+        wavelet_fusion_alpha=getattr(args, "wavelet_fusion_alpha", 0.8),
+        wavelet_threshold_lo=getattr(args, "wavelet_threshold_lo", 0.6),
+        wavelet_threshold_hi=getattr(args, "wavelet_threshold_hi", 0.85),
+        wavelet_threshold_lo_n=getattr(args, "wavelet_threshold_lo_n", 3),
+        wavelet_threshold_hi_n=getattr(args, "wavelet_threshold_hi_n", 10),
+        wavelet_max_protos_per_class=getattr(args, "wavelet_max_protos_per_class", 20),
+        wavelet_warmup_epochs=getattr(args, "wavelet_warmup_epochs", 3),
+        wavelet_min_protos_for_gate=getattr(args, "wavelet_min_protos_for_gate", 3),
+        wavelet_gate_topk=getattr(args, "wavelet_gate_topk", 300),
     )
     return model
 

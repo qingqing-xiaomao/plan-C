@@ -33,6 +33,8 @@ from rfdetr.training.callbacks import (
     GPUMemoryTQDMProgressBar,
     RFDETREarlyStopping,
     RFDETREMACallback,
+    WaveletGateWarmupCallback,
+    WaveletPrototypeSaveCallback,
 )
 from rfdetr.training.callbacks.coco_eval import COCOEvalCallback
 from rfdetr.utilities.logger import get_logger
@@ -239,6 +241,11 @@ def _append_training_callbacks(
     # Drop-path / dropout scheduling (vit_encoder_num_layers defaults to 12).
     if tc.drop_path > 0.0:
         callbacks.append(DropPathCallback(drop_path=tc.drop_path))
+
+    # Wavelet-prototype false-alarm branch: epoch warm-up gate + library persistence.
+    if getattr(model_config, "use_wavelet_prototype", False):
+        callbacks.append(WaveletGateWarmupCallback())
+        callbacks.append(WaveletPrototypeSaveCallback(output_dir=tc.output_dir))
 
     # Latest resume checkpoint — overwritten every epoch.
     # Skip when checkpoint_interval == 1 to avoid duplicate ModelCheckpoint state_key.

@@ -525,6 +525,20 @@ class ModelConfig(BaseConfig):
     semantic_mask_path: str = ""
     semantic_mask_smoothness: float = Field(default=2.0, gt=0.0)
     prototype_background_logit: float | None = None
+    use_wavelet_prototype: bool = False
+    wavelet_prototype_path: str = ""
+    wavelet_roi_size: int = Field(default=16, ge=4)
+    wavelet_gate_beta: float = Field(default=4.0, gt=0.0)
+    wavelet_gate_min: float = Field(default=0.02, gt=0.0, le=1.0)
+    wavelet_fusion_alpha: float = Field(default=0.8, gt=0.0, lt=1.0)
+    wavelet_threshold_lo: float = Field(default=0.6, gt=0.0, le=1.0)
+    wavelet_threshold_hi: float = Field(default=0.85, gt=0.0, le=1.0)
+    wavelet_threshold_lo_n: int = Field(default=3, ge=1)
+    wavelet_threshold_hi_n: int = Field(default=10, ge=1)
+    wavelet_max_protos_per_class: int = Field(default=20, ge=1)
+    wavelet_warmup_epochs: int = Field(default=3, ge=0)
+    wavelet_min_protos_for_gate: int = Field(default=3, ge=1)
+    wavelet_gate_topk: int = Field(default=300, ge=1)
     mask_downsample_ratio: int = 4
     backbone_lora: bool = False
     freeze_encoder: bool = False
