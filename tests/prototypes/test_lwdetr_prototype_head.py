@@ -5,9 +5,8 @@
 # ------------------------------------------------------------------------
 """Tests for the optional prototype classification head in LWDETR.
 
-Covers the eval-only prototype branch: lazy classifier build, linear-head
-fallback, TSMa semantic-mask application, and config plumbing.  The model is
-built with MagicMock backbone/transformer objects (same pattern as
+Covers the eval-only prototype branch: lazy classifier build, linear-head fallback, TSMa semantic-mask application, and
+config plumbing.  The model is built with MagicMock backbone/transformer objects (same pattern as
 ``tests/models/test_lwdetr_keypoints.py``) so no heavy DINOv2 weights load.
 """
 
@@ -102,8 +101,8 @@ def _write_prototypes(
 ) -> Path:
     """Write a classifier payload to ``tmp_path/prototypes.pkl`` and return its path.
 
-    ``backfill_names=False`` writes the payload with ``class_names=None`` (the
-    classifier's own default), letting tests exercise the missing-names path.
+    ``backfill_names=False`` writes the payload with ``class_names=None`` (the classifier's own default), letting tests
+    exercise the missing-names path.
     """
     if class_names is None and backfill_names:
         class_names = [f"class_{i}" for i in range(num_classes_fg)]
@@ -396,8 +395,9 @@ class TestConfigPlumbing:
 
         transformer = MagicMock()
         transformer.d_model = 8
-        with patch("rfdetr.models.lwdetr.build_backbone", return_value=MagicMock()), patch(
-            "rfdetr.models.lwdetr.build_transformer", return_value=transformer
+        with (
+            patch("rfdetr.models.lwdetr.build_backbone", return_value=MagicMock()),
+            patch("rfdetr.models.lwdetr.build_transformer", return_value=transformer),
         ):
             model = build_model(ns)
 

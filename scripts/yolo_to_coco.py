@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
 
 from PIL import Image
@@ -185,7 +184,9 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Convert a YOLO dataset to RF-DETR Roboflow-COCO layout.")
     parser.add_argument("--src", required=True, help="YOLO dataset root containing dataset.yaml + images/ + labels/")
     parser.add_argument("--out", required=True, help="Output directory (train/, valid/, test/ created inside)")
-    parser.add_argument("--splits", default="train,val,test", help="Comma-separated YOLO split names (default: train,val,test)")
+    parser.add_argument(
+        "--splits", default="train,val,test", help="Comma-separated YOLO split names (default: train,val,test)"
+    )
     parser.add_argument("--overwrite", action="store_true", help="Re-link/replace existing output files")
     args = parser.parse_args(argv)
 

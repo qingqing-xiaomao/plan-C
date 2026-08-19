@@ -1,4 +1,9 @@
 #!/usr/bin/env python
+# ------------------------------------------------------------------------
+# RF-DETR
+# Copyright (c) 2025 Roboflow. All Rights Reserved.
+# Licensed under the Apache License, Version 2.0 [see LICENSE for details]
+# ------------------------------------------------------------------------
 """Parse RF-DETR training logs and compute the user-defined "super-class"
 average precision.
 
@@ -23,10 +28,26 @@ from pathlib import Path
 
 SUPERCLASSES: dict[str, list[str]] = {
     "aircraft": [
-        "A1_SU-35", "A2_C-130", "A3_C-17", "A4_C-5", "A5_F-16", "A6_TU-160",
-        "A7_E-3", "A8_B-52", "A9_P-3C", "A10_B-1B", "A11_E-8", "A12_TU-22",
-        "A13_F-15", "A14_KC-135", "A15_F-22", "A16_FA-18", "A17_TU-95",
-        "A18_KC-10", "A19_SU-34", "A20_SU-24",
+        "A1_SU-35",
+        "A2_C-130",
+        "A3_C-17",
+        "A4_C-5",
+        "A5_F-16",
+        "A6_TU-160",
+        "A7_E-3",
+        "A8_B-52",
+        "A9_P-3C",
+        "A10_B-1B",
+        "A11_E-8",
+        "A12_TU-22",
+        "A13_F-15",
+        "A14_KC-135",
+        "A15_F-22",
+        "A16_FA-18",
+        "A17_TU-95",
+        "A18_KC-10",
+        "A19_SU-34",
+        "A20_SU-24",
     ],
     "other": ["HM", "LQS", "QHS", "MS"],
     "FSC": ["FSC"],
@@ -39,8 +60,8 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 def _parse_per_class_table(log_text: str) -> list[tuple[int, dict[str, float]]]:
     """Extract (epoch, {class: ap50_95}) pairs from the log's rich tables.
 
-    Tables appear as blocks headed ``Val (Epoch N/100) — Per-class Metrics``
-    followed by rows ``│ <name> │ <ap50_95> │ <ar> │ <f1> │ <prec> │ <recall> │``.
+    Tables appear as blocks headed ``Val (Epoch N/100) — Per-class Metrics`` followed by rows ``│ <name> │ <ap50_95> │
+    <ar> │ <f1> │ <prec> │ <recall> │``.
     """
     results: list[tuple[int, dict[str, float]]] = []
     lines = log_text.splitlines()
@@ -102,7 +123,7 @@ def main() -> None:
         by_epoch[epoch] = per_class
     tables = sorted(by_epoch.items())
 
-    rows = tables if args.last <= 0 else tables[-args.last:]
+    rows = tables if args.last <= 0 else tables[-args.last :]
     print(f"{'epoch':>6} | {'aircraft':>8} {'other':>6} {'FSC':>6} | superclass_mAP  (coco_mAP ref)")
     for epoch, per_class in rows:
         sc = compute_superclass_map(per_class)

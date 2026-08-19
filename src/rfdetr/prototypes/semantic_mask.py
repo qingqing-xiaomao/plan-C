@@ -72,7 +72,9 @@ class _ClassMaskInfo:
     init_rank: float
 
     @classmethod
-    def from_items(cls, items: list[tuple[int, float]] | tuple[tuple[int, float], ...], *, embed_dim: int) -> _ClassMaskInfo:
+    def from_items(
+        cls, items: list[tuple[int, float]] | tuple[tuple[int, float], ...], *, embed_dim: int
+    ) -> _ClassMaskInfo:
         """Build an info record from raw ``(channel, score)`` pairs.
 
         Sorts descending by score (ties by channel), validates uniqueness and the
@@ -276,7 +278,10 @@ class SemanticMask(nn.Module):
         """
 
         def section(info_map: Mapping[str, _ClassMaskInfo]) -> dict[str, dict[str, dict[str, float]]]:
-            return {name: {"indices": {str(idx): float(score) for idx, score in info.items}} for name, info in info_map.items()}
+            return {
+                name: {"indices": {str(idx): float(score) for idx, score in info.items}}
+                for name, info in info_map.items()
+            }
 
         return {"base": section(self._base_info), "novel": section(self._novel_info)}
 
@@ -322,7 +327,9 @@ class SemanticMask(nn.Module):
             with ``max_rank > 0`` (``0.0`` when none qualify).
         """
         base_rank_max = self.semantic_mask_base_rank_max.to(device=device, dtype=dtype)
-        threshold_values = base_rank_max * torch.sigmoid(self.semantic_mask_threshold_raw.to(device=device, dtype=dtype))
+        threshold_values = base_rank_max * torch.sigmoid(
+            self.semantic_mask_threshold_raw.to(device=device, dtype=dtype)
+        )
         valid = base_rank_max > 0
         if valid.any():
             base_mean = threshold_values[valid].mean()

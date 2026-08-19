@@ -66,7 +66,7 @@ See the [Changelog](../changelog.md) for the full list of changes in each releas
     ```python
     from rfdetr.datasets.aug_configs import AUG_CONFIG
 
-    train_config = TrainConfig(aug_config=AUG_CONFIG, ...)
+    train_config = TrainConfig(aug_config=AUG_CONFIG)  # ...remaining kwargs
     ```
 
     Installing `rfdetr[augment]` alone is **not** sufficient to pin this behaviour — with
@@ -76,7 +76,7 @@ See the [Changelog](../changelog.md) for the full list of changes in each releas
     what is installed is:
 
     ```python
-    train_config = TrainConfig(augmentation_backend="torchvision", ...)
+    train_config = TrainConfig(augmentation_backend="torchvision")  # ...remaining kwargs
     ```
 
 ### Removed

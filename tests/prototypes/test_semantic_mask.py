@@ -48,7 +48,7 @@ class TestMaskConstruction:
             embed_dim=8,
         )
         proto = torch.ones(2, 8)
-        out = mask.mask_prototypes(proto, ["a", "b"])
+        mask.mask_prototypes(proto, ["a", "b"])
         threshold_values, _ = mask._base_threshold(proto.device, proto.dtype)
         assert threshold_values[0] > 0
         assert threshold_values[1] > threshold_values[0]
@@ -173,7 +173,7 @@ class TestLoadingValidation:
 
 
 class TestSerialization:
-    """save / to_dict round-trips reproduce the same masks."""
+    """Save / to_dict round-trips reproduce the same masks."""
 
     def test_save_load_roundtrip(self, tmp_path: Path) -> None:
         data = {"base": {"a": {"indices": {"0": 1.0, "1": 0.5}}}, "novel": {"b": {"indices": [2, 3]}}}

@@ -204,7 +204,9 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Generate a ReSet-format semantic-mask JSON from extracted instance tokens."
     )
-    parser.add_argument("--input", required=True, help="Path to an extracted-tokens *.pkl from rfdetr-prototypes-extract.")
+    parser.add_argument(
+        "--input", required=True, help="Path to an extracted-tokens *.pkl from rfdetr-prototypes-extract."
+    )
     parser.add_argument("--out", required=True, help="Destination *.json path.")
     parser.add_argument("--top-k", type=int, default=32, help="Top channels to keep per class (default: 32).")
     parser.add_argument("--base", required=True, help="Comma-separated base class names.")
@@ -237,4 +239,6 @@ def main(argv: list[str] | None = None) -> None:
         top_k=args.top_k,
     )
     save_semantic_mask_json(args.out, result)
-    print(f"Saved semantic-mask JSON for {len(base_classes)} base and {len(novel_classes)} novel classes to {args.out}.")
+    print(
+        f"Saved semantic-mask JSON for {len(base_classes)} base and {len(novel_classes)} novel classes to {args.out}."
+    )

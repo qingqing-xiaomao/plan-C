@@ -151,7 +151,9 @@ class TestBuildSemanticMaskJson:
     def test_invalid_topk_raises(self) -> None:
         tokens, labels = _three_class_tokens()
         with pytest.raises(ValueError):
-            build_semantic_mask_json(tokens, labels, _CLASS_NAMES, base_classes=["a"], novel_classes=["b", "c"], top_k=0)
+            build_semantic_mask_json(
+                tokens, labels, _CLASS_NAMES, base_classes=["a"], novel_classes=["b", "c"], top_k=0
+            )
 
     def test_deterministic(self) -> None:
         tokens, labels = _three_class_tokens()
@@ -166,7 +168,9 @@ class TestSaveLoad:
 
     def test_output_consumable_by_semantic_mask(self, tmp_path: Path) -> None:
         tokens, labels = _three_class_tokens()
-        data = build_semantic_mask_json(tokens, labels, _CLASS_NAMES, base_classes=["a"], novel_classes=["b", "c"], top_k=1)
+        data = build_semantic_mask_json(
+            tokens, labels, _CLASS_NAMES, base_classes=["a"], novel_classes=["b", "c"], top_k=1
+        )
         path = tmp_path / "mask.json"
         save_semantic_mask_json(path, data)
 
