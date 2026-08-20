@@ -30,7 +30,7 @@ import math
 from pathlib import Path
 
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # noqa: N812
 from torch import Tensor
 
 from rfdetr.utilities.io import _safe_torch_load
@@ -332,10 +332,13 @@ class WaveletPrototypeLibrary:
     def update_from_descriptors(self, descriptors: Tensor, class_ids: Tensor) -> None:
         """Fuse or append each descriptor into its class's prototype set.
 
-        A descriptor is fused into the best-matching prototype when its max cosine
-        similarity meets the class's adaptive threshold; otherwise it is appended
-        as a new prototype (up to ``max_prototypes_per_class``).  Everything is
-        detached and runs under ``no_grad``.
+        The first ``threshold_lo_n`` (default 3) samples per class are **always appended** as
+        new prototypes ("前三个的要求不要那么紧"): the base forms are built up first, so every
+        class with enough samples ends up with at least ``threshold_lo_n`` prototypes.  Once a
+        class has reached that floor, a descriptor is fused into the best-matching prototype when
+        its max cosine similarity meets the class's adaptive threshold, otherwise it is appended
+        as a new prototype (up to ``max_prototypes_per_class``).  Everything is detached and
+        runs under ``no_grad``.
 
         Args:
             descriptors: ``(N, D)`` descriptors (L2-normalised defensively).
@@ -348,9 +351,12 @@ class WaveletPrototypeLibrary:
             if c < 0 or c >= self.num_classes:
                 continue
             count = int(self.counts[c])
-            if count == 0:
-                self.prototypes[c, 0] = descriptor
-                self.counts[c] = 1
+            # Base-form guarantee: accumulate up to ``threshold_lo_n`` prototypes per class
+            # without any fusion, so each class reaches the per-class gate floor.
+            if count < self.threshold_lo_n:
+                if count < self.max_prototypes_per_class:
+                    self.prototypes[c, count] = descriptor
+                    self.counts[c] = count + 1
                 continue
             sims = self.prototypes[c, :count] @ descriptor
             best, best_j = sims.max(dim=0)

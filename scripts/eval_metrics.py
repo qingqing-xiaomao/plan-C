@@ -539,6 +539,13 @@ def main() -> None:
         default="",
         help="Path to a trained wavelet_prototypes.pt library (written by train_nano_coco.py).",
     )
+    parser.add_argument(
+        "--wavelet_min_protos_for_gate",
+        type=int,
+        default=3,
+        help="Minimum prototype count per class before the gate applies to that class "
+        "(1 = use the class-average prototype immediately).",
+    )
     args = parser.parse_args()
 
     split = args.split
@@ -559,6 +566,7 @@ def main() -> None:
             args.checkpoint,
             use_wavelet_prototype=True,
             wavelet_prototype_path=args.wavelet_prototype_path,
+            wavelet_min_protos_for_gate=args.wavelet_min_protos_for_gate,
         )
     else:
         model = RFDETR.from_checkpoint(args.checkpoint)

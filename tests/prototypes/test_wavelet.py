@@ -15,7 +15,7 @@ import math
 
 import pytest
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # noqa: N812
 
 from rfdetr.prototypes.wavelet import (
     WaveletPrototypeLibrary,
@@ -150,12 +150,23 @@ class TestWaveletPrototypeLibrary:
         assert lib.counts[0] == 1
         assert torch.allclose(lib.prototypes[0, 0], v)
 
-    def test_identical_descriptor_fuses(self) -> None:
+    def test_base_forms_always_appended(self) -> None:
+        # The first threshold_lo_n (3) samples per class always append — even identical ones —
+        # so every class reaches at least 3 prototypes; the 4th identical sample then fuses.
+        lib = WaveletPrototypeLibrary(num_classes=1, descriptor_dim=4)
+        v = F.normalize(torch.tensor([1.0, 0, 0, 0]), dim=-1)
+        lib.update_from_descriptors(v.repeat(4, 1), torch.zeros(4, dtype=torch.long))
+        assert lib.counts[0] == 3
+        assert torch.allclose(lib.prototypes[0, 0], v)
+
+    def test_identical_descriptors_append_to_floor_then_fuse(self) -> None:
         lib = WaveletPrototypeLibrary(num_classes=2, descriptor_dim=4)
         v = F.normalize(torch.randn(4), dim=-1)
+        for _ in range(3):
+            lib.update_from_descriptors(v[None], torch.tensor([0]))
+        assert lib.counts[0] == 3  # base forms always appended up to the floor
         lib.update_from_descriptors(v[None], torch.tensor([0]))
-        lib.update_from_descriptors(v[None], torch.tensor([0]))
-        assert lib.counts[0] == 1
+        assert lib.counts[0] == 3  # identical descriptor now fuses; count unchanged
         assert torch.allclose(lib.prototypes[0, 0], v)
 
     def test_orthogonal_descriptor_appends(self) -> None:
@@ -171,8 +182,11 @@ class TestWaveletPrototypeLibrary:
         p = torch.tensor([1.0, 0, 0, 0])
         v = F.normalize(torch.tensor([0.95, math.sqrt(1 - 0.95**2), 0, 0]), dim=-1)
         assert torch.allclose(F.cosine_similarity(p, v, dim=-1), torch.tensor(0.95), atol=1e-5)
+        # Seed three prototypes so the adaptive-threshold fusion path is active (count >= 3).
         lib.prototypes[0, 0] = p
-        lib.counts[0] = 1
+        lib.prototypes[0, 1] = torch.tensor([0.0, 1, 0, 0])
+        lib.prototypes[0, 2] = torch.tensor([0.0, 0, 1, 0])
+        lib.counts[0] = 3
         lib.update_from_descriptors(v[None], torch.tensor([0]))
         expected = F.normalize(0.8 * p + 0.2 * v, dim=-1)
         assert torch.allclose(lib.prototypes[0, 0], expected, atol=1e-6)
