@@ -102,8 +102,12 @@ def _make_targets(batch_size: int = 2) -> list[dict[str, torch.Tensor]]:
     return targets
 
 
-def _write_library(tmp_path: Path, descriptor_dim: int = 32) -> Path:
-    """Write a small wavelet prototype library file and return its path."""
+def _write_library(tmp_path: Path, descriptor_dim: int = 536) -> Path:
+    """Write a small wavelet prototype library file and return its path.
+
+    The default ``descriptor_dim`` matches the spatial descriptor for the mocked
+    model (``hidden_dim=8``, ``roi_size=16`` -> ``8*64 + 3*8 = 536``).
+    """
     lib = WaveletPrototypeLibrary(num_classes=2, descriptor_dim=descriptor_dim, max_prototypes_per_class=20)
     lib.prototypes[0, 0] = torch.nn.functional.normalize(torch.randn(descriptor_dim), dim=-1)
     lib.prototypes[1, 0] = torch.nn.functional.normalize(torch.randn(descriptor_dim), dim=-1)

@@ -79,7 +79,7 @@ class TestBoxDescriptors:
         feature = torch.randn(8, 16, 16)
         boxes = torch.tensor([[0.5, 0.5, 0.5, 0.5], [0.25, 0.75, 0.3, 0.2]])
         desc = box_descriptors(feature, boxes)
-        assert desc.shape == (2, 32)
+        assert desc.shape == (2, 8 * 64 + 3 * 8)  # C*(roi//2)^2 + 3C
         assert torch.allclose(desc.norm(dim=-1), torch.ones(2), atol=1e-5)
 
     def test_constant_per_channel(self) -> None:
@@ -87,9 +87,11 @@ class TestBoxDescriptors:
         feature = torch.arange(1, c + 1, dtype=torch.float32).view(c, 1, 1).expand(c, 16, 16)
         boxes = torch.tensor([[0.5, 0.5, 0.5, 0.5]])
         desc = box_descriptors(feature, boxes)
-        expected = F.normalize(torch.arange(1, c + 1, dtype=torch.float32), dim=-1)
-        assert torch.allclose(desc[0, :c], expected, atol=1e-5)
-        assert torch.allclose(desc[0, c:], torch.zeros(desc.shape[1] - c), atol=1e-6)
+        # LL spatial part: each channel block is 64 identical entries (constant feature).
+        ll = desc[0, : c * 64].view(c, 64)
+        assert torch.allclose(ll, ll[:, :1].expand(-1, 64), atol=1e-6)
+        # Detail subband means are zero for a constant feature.
+        assert torch.allclose(desc[0, c * 64 :], torch.zeros(3 * c), atol=1e-6)
 
     def test_constant_feature_translation_invariant(self) -> None:
         feature = torch.full((3, 16, 16), 0.5)

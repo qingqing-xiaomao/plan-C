@@ -461,14 +461,14 @@ class LWDETR(nn.Module):
         """
         # Method-local import: the prototypes package imports back into ``_namespace`` and would
         # otherwise create a circular import at module load time.
-        from rfdetr.prototypes.wavelet import WaveletPrototypeLibrary, box_descriptors
+        from rfdetr.prototypes.wavelet import WaveletPrototypeLibrary, box_descriptors, descriptor_dim
 
         if self._wavelet_library is None:
             # Create the library on the wavelet feature's device/dtype so gate scoring and the
             # logit adjustment never cross devices during GPU training/eval.
             self._wavelet_library = WaveletPrototypeLibrary(
                 num_classes=self.class_embed.out_features - 1,
-                descriptor_dim=4 * wavelet_feature.shape[1],
+                descriptor_dim=descriptor_dim(wavelet_feature.shape[1], self.wavelet_roi_size),
                 max_prototypes_per_class=self.wavelet_max_protos_per_class,
                 fusion_alpha=self.wavelet_fusion_alpha,
                 threshold_lo=self.wavelet_threshold_lo,
@@ -514,7 +514,9 @@ class LWDETR(nn.Module):
                 f"wavelet prototype library {self.wavelet_prototype_path!r} has {library.num_classes} "
                 f"classes, but the detection head expects {self.class_embed.out_features - 1}."
             )
-        expected_dim = 4 * self.transformer.d_model  # wavelet branch samples hidden_dim channels
+        from rfdetr.prototypes.wavelet import descriptor_dim
+
+        expected_dim = descriptor_dim(self.transformer.d_model, self.wavelet_roi_size)
         if library.descriptor_dim != expected_dim:
             raise ValueError(
                 f"wavelet prototype library {self.wavelet_prototype_path!r} has descriptor_dim "

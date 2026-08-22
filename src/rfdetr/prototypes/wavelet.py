@@ -41,6 +41,7 @@ __all__ = [
     "apply_gate_logits",
     "batch_box_descriptors",
     "box_descriptors",
+    "descriptor_dim",
     "haar_2d",
     "multiplicative_gate",
 ]
@@ -135,6 +136,23 @@ def adaptive_threshold(
     return lo + (hi - lo) * (count - lo_n) / (hi_n - lo_n)
 
 
+def descriptor_dim(channels: int, roi_size: int) -> int:
+    """Dimensionality of the spatial wavelet descriptor.
+
+    ``box_descriptors`` returns ``C * (roi_size//2)^2`` (the flattened LL subband) plus
+    ``3 * C`` (the LH/HL/HH per-channel energies).
+
+    Args:
+        channels: Number of feature-map channels ``C``.
+        roi_size: Even ROI side length used by :func:`box_descriptors`.
+
+    Returns:
+        The descriptor dimensionality.
+    """
+    half = roi_size // 2
+    return channels * (half * half) + 3 * channels
+
+
 def _subband_mean(sub: Tensor) -> Tensor:
     """Spatial mean of a wavelet subband.
 
@@ -204,10 +222,24 @@ def box_descriptors(feature: Tensor, boxes: Tensor, roi_size: int = 16) -> Tenso
             align_corners=False,
         )
         ll, lh, hl, hh = haar_2d(patches)
+        # Spatial descriptor: keep the LL subband's spatial layout (so differently-shaped
+        # instances of a class are distinguishable) plus the high-frequency detail-subband
+        # energies. The old per-subband-mean descriptor averaged away intra-class variation,
+        # which made every instance of a class look near-identical and fused them into a
+        # single prototype; preserving spatial structure lets diverse forms accumulate as
+        # separate prototypes.
         desc_chunks.append(
-            torch.cat([_subband_mean(ll), _subband_mean(lh), _subband_mean(hl), _subband_mean(hh)], dim=-1)
+            torch.cat(
+                [
+                    ll.flatten(start_dim=1),  # (chunk, C * (roi//2)^2)
+                    _subband_mean(lh),
+                    _subband_mean(hl),
+                    _subband_mean(hh),
+                ],
+                dim=-1,
+            )
         )
-    descriptor = torch.cat(desc_chunks, dim=0)  # (N, 4C)
+    descriptor = torch.cat(desc_chunks, dim=0)  # (N, C*(roi//2)^2 + 3C)
     return F.normalize(descriptor, dim=-1)
 
 
