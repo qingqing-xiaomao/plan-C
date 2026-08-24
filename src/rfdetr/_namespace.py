@@ -76,6 +76,11 @@ _MC_NAMESPACE_FIELDS = {
     "wavelet_warmup_epochs",
     "wavelet_min_protos_for_gate",
     "wavelet_gate_topk",
+    "wavelet_learnable_gate",
+    "wavelet_gate_hidden",
+    "wavelet_gate_topk_sims",
+    "wavelet_gate_neg_threshold",
+    "wavelet_gate_pos_weight",
 }
 
 # TrainConfig fields NOT forwarded to the legacy namespace.

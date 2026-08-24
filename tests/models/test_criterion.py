@@ -7,6 +7,7 @@
 
 import pytest
 import torch
+import torch.nn.functional as F  # noqa: N812
 
 from rfdetr.models.criterion import SetCriterion
 
@@ -137,3 +138,79 @@ class TestLossMasksEmptyMatch:
         assert spatial_features.grad is not None
         assert query_features.grad is not None
         assert bias.grad is not None
+
+
+class TestLossGate:
+    """BCE supervision for the learnable wavelet gate."""
+
+    @staticmethod
+    def _criterion(**overrides: object) -> SetCriterion:
+        """Bare criterion with gate knobs set.
+
+        Examples:
+            >>> isinstance(TestLossGate._criterion(), SetCriterion)
+            True
+        """
+        criterion = SetCriterion.__new__(SetCriterion)
+        criterion.training = True
+        criterion.num_classes = 3  # foreground 0..1, background slot 2
+        criterion.wavelet_gate_neg_threshold = 0.3
+        criterion.wavelet_gate_pos_weight = 2.0
+        for k, v in overrides.items():
+            setattr(criterion, k, v)
+        return criterion
+
+    def test_matched_positive_and_confident_unmatched_negative(self) -> None:
+        criterion = self._criterion()
+        gate = torch.tensor([[0.9, 0.1, 0.1], [0.9, 0.9, 0.1]])
+        valid = torch.ones(2, 3, dtype=torch.bool)
+        raw = torch.zeros(2, 3, 3)
+        raw[0, 0, 0] = 2.0  # matched -> keep
+        raw[0, 1, 0] = 2.0  # confident unmatched -> suppress
+        raw[0, 2, :] = -3.0  # low-conf unmatched -> ignored
+        raw[1, 0, 0] = 2.0  # matched -> keep
+        raw[1, 1, 2] = 2.0  # argmax is the background slot -> ignored
+        raw[1, 2, 0] = 2.0  # confident unmatched -> suppress
+        outputs = {"pred_gate": gate, "pred_gate_valid": valid, "pred_logits_raw": raw}
+        indices = [
+            (torch.tensor([0]), torch.tensor([0])),  # image 0: query 0 matched
+            (torch.tensor([0]), torch.tensor([0])),  # image 1: query 0 matched
+        ]
+        loss = criterion.loss_gate(outputs, [], indices, torch.tensor(1.0))
+        assert "loss_gate" in loss
+        g = torch.tensor([0.9, 0.9, 0.1, 0.1], dtype=torch.float32)
+        t = torch.tensor([1.0, 1.0, 0.0, 0.0], dtype=torch.float32)
+        w = torch.tensor([2.0, 2.0, 1.0, 1.0], dtype=torch.float32)
+        expected = (F.binary_cross_entropy(g, t, reduction="none") * w).sum()
+        assert torch.allclose(loss["loss_gate"], expected)
+
+    def test_no_selected_returns_connected_zero(self) -> None:
+        criterion = self._criterion()
+        outputs = {
+            "pred_gate": torch.ones(2, 2),
+            "pred_gate_valid": torch.zeros(2, 2, dtype=torch.bool),
+            "pred_logits_raw": torch.zeros(2, 2, 3),
+        }
+        loss = criterion.loss_gate(outputs, [], [(torch.tensor([0]), torch.tensor([0]))], torch.tensor(1.0))
+        assert loss["loss_gate"].item() == 0.0
+
+    def test_normalized_by_num_boxes(self) -> None:
+        criterion = self._criterion()
+        outputs = {
+            "pred_gate": torch.tensor([[0.9, 0.1]]),
+            "pred_gate_valid": torch.ones(1, 2, dtype=torch.bool),
+            "pred_logits_raw": torch.tensor([[[2.0, 0.0, 0.0], [2.0, 0.0, 0.0]]]),
+        }
+        indices = [(torch.tensor([0]), torch.tensor([0]))]
+        loss_4 = criterion.loss_gate(outputs, [], indices, torch.tensor(4.0))
+        loss_1 = criterion.loss_gate(outputs, [], indices, torch.tensor(1.0))
+        assert torch.allclose(loss_4["loss_gate"] * 4.0, loss_1["loss_gate"])
+
+    def test_matcher_inputs_swaps_raw_when_present(self) -> None:
+        d = {"pred_logits": torch.zeros(1), "pred_logits_raw": torch.ones(1)}
+        out = SetCriterion._matcher_inputs(d)
+        assert torch.equal(out["pred_logits"], d["pred_logits_raw"])
+        d2 = {"pred_logits": torch.zeros(1)}
+        out2 = SetCriterion._matcher_inputs(d2)
+        assert torch.equal(out2["pred_logits"], d2["pred_logits"])
+        assert "pred_logits_raw" not in out2

@@ -211,16 +211,24 @@ def box_descriptors(feature: Tensor, boxes: Tensor, roi_size: int = 16) -> Tenso
     # concatenate the compact (chunk, 4C) descriptors. Never materialize the (N, C, roi, roi)
     # patch tensor for all boxes at once: with group_detr training that would be N = num_queries
     # x group_detr ~ 3900 boxes per image -> a ~1GB tensor that OOMs an 11GB GPU.
+    #
+    # grid_sample is called with a single image copy (batch=1) and a flattened (1, m*roi^2, 1, 2)
+    # grid rather than ``feature[None].expand(m, -1, -1, -1)``.  Both sample identical points, but
+    # the expand path's backward materialises an (m, C, H, W) input gradient (one copy per box —
+    # ~4.8GB at m=256 on a stride-4 map), while the flattened path keeps a single (C, H, W)
+    # gradient (measured ~420MB) — which is what lets the learnable gate train on an 11GB GPU.
     desc_chunks: list[Tensor] = []
     for start in range(0, n, _CHUNK):
-        chunk = grid[start : start + _CHUNK]
+        chunk = grid[start : start + _CHUNK]  # (m, roi, roi, 2)
+        flat_grid = chunk.reshape(chunk.shape[0] * roi_size * roi_size, 2)[None, :, None, :]  # (1, m*roi^2, 1, 2)
         patches = F.grid_sample(
-            feature[None].expand(chunk.shape[0], -1, -1, -1),
-            chunk,
+            feature[None],
+            flat_grid,
             mode="bilinear",
             padding_mode="zeros",
             align_corners=False,
-        )
+        )  # (1, C, m*roi^2, 1)
+        patches = patches.squeeze(3).transpose(1, 2).reshape(chunk.shape[0], roi_size, roi_size, -1).permute(0, 3, 1, 2)
         ll, lh, hl, hh = haar_2d(patches)
         # Spatial descriptor: keep the LL subband's spatial layout (so differently-shaped
         # instances of a class are distinguishable) plus the high-frequency detail-subband
@@ -403,6 +411,31 @@ class WaveletPrototypeLibrary:
                 self.prototypes[c, count] = descriptor
                 self.counts[c] = count + 1
 
+    def sims(self, descriptors: Tensor) -> Tensor:
+        """Cosine similarity of each descriptor against every prototype slot (differentiable).
+
+        Unlike :meth:`score`, this method does **not** run under ``no_grad`` and does not
+        reduce over classes: it returns the full per-class similarity matrix, so a learnable
+        gate can consume (and back-propagate through) the top-k prototype similarities of
+        each query's predicted class.  Padded (unused) prototype slots are masked to ``-inf``
+        so an all-zero padding vector can never outscore a genuine negative similarity.
+
+        Args:
+            descriptors: Descriptors of shape ``(..., D)``.
+
+        Returns:
+            Similarities of shape ``(..., num_classes, max_prototypes_per_class)`` in
+            ``[-1, 1]`` with padded slots set to ``-inf``.
+        """
+        descriptors = F.normalize(descriptors, dim=-1).to(self.prototypes.device, self.prototypes.dtype)
+        protos = F.normalize(self.prototypes, dim=-1)
+        sims = torch.einsum("...d,ckd->...ck", descriptors, protos)  # (..., C, max_protos)
+        padded = (
+            torch.arange(self.max_prototypes_per_class, device=sims.device)[None, :]
+            >= self.counts.to(sims.device)[:, None]
+        )
+        return sims.masked_fill(padded, float("-inf"))
+
     @torch.no_grad()
     def score(self, descriptors: Tensor, class_ids: Tensor) -> Tensor:
         """Max cosine similarity of each descriptor against its class's prototypes.
@@ -420,15 +453,7 @@ class WaveletPrototypeLibrary:
             Similarities of shape ``(...)`` in ``[-1, 1]`` (``1.0`` for empty
             or out-of-range classes).
         """
-        descriptors = F.normalize(descriptors, dim=-1).to(self.prototypes.device, self.prototypes.dtype)
-        protos = F.normalize(self.prototypes, dim=-1)
-        sims = torch.einsum("...d,ckd->...ck", descriptors, protos)  # (..., C, max_protos)
-        padded = (
-            torch.arange(self.max_prototypes_per_class, device=sims.device)[None, :]
-            >= self.counts.to(sims.device)[:, None]
-        )
-        sims = sims.masked_fill(padded, float("-inf"))
-        max_sim = sims.max(dim=-1).values  # (..., C)
+        max_sim = self.sims(descriptors).max(dim=-1).values  # (..., C)
         ids = class_ids.to(max_sim.device).clamp(0, self.num_classes - 1)
         out = max_sim.gather(-1, ids.unsqueeze(-1)).squeeze(-1)
         valid = (class_ids >= 0) & (class_ids < self.num_classes)

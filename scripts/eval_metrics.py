@@ -546,6 +546,21 @@ def main() -> None:
         help="Minimum prototype count per class before the gate applies to that class "
         "(1 = use the class-average prototype immediately).",
     )
+    parser.add_argument(
+        "--wavelet_learnable_gate",
+        action="store_true",
+        help="Build the learnable gate (stride-4 WaveletRefineBranch + WaveletGateNet MLP) for eval. "
+        "Required when the checkpoint was trained with the learnable gate — its state dict contains "
+        "wavelet_refine.*/wavelet_gate_net.* params that are otherwise left unconsumed and the eval "
+        "silently falls back to the frozen hard gate.",
+    )
+    parser.add_argument("--wavelet_gate_hidden", type=int, default=128, help="WaveletGateNet hidden width.")
+    parser.add_argument(
+        "--wavelet_gate_topk_sims",
+        type=int,
+        default=5,
+        help="Top prototype similarities per predicted class fed to the gate MLP.",
+    )
     args = parser.parse_args()
 
     split = args.split
@@ -567,6 +582,9 @@ def main() -> None:
             use_wavelet_prototype=True,
             wavelet_prototype_path=args.wavelet_prototype_path,
             wavelet_min_protos_for_gate=args.wavelet_min_protos_for_gate,
+            wavelet_learnable_gate=args.wavelet_learnable_gate,
+            wavelet_gate_hidden=args.wavelet_gate_hidden,
+            wavelet_gate_topk_sims=args.wavelet_gate_topk_sims,
         )
     else:
         model = RFDETR.from_checkpoint(args.checkpoint)

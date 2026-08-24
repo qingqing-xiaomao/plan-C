@@ -177,6 +177,28 @@ class TestBuildCriterionCharacterization:
         criterion, _ = build_criterion_and_postprocessors(ns)
         assert criterion.losses == ["labels", "boxes", "cardinality"]
 
+    def test_learnable_gate_adds_gate_loss(self) -> None:
+        """The learnable-gate flag registers loss_gate (weight + losses entry)."""
+        mc = RFDETRBaseConfig(
+            num_classes=25,
+            pretrain_weights=None,
+            device="cpu",
+            use_wavelet_prototype=True,
+            wavelet_learnable_gate=True,
+        )
+        ns = _make_ns(mc=mc)
+        criterion, _ = build_criterion_and_postprocessors(ns)
+        assert "gate" in criterion.losses
+        assert "loss_gate" in criterion.weight_dict
+
+    def test_no_gate_loss_without_learnable_flag(self) -> None:
+        """Without the learnable flag the frozen gate adds no loss."""
+        mc = RFDETRBaseConfig(num_classes=25, pretrain_weights=None, device="cpu", use_wavelet_prototype=True)
+        ns = _make_ns(mc=mc)
+        criterion, _ = build_criterion_and_postprocessors(ns)
+        assert "gate" not in criterion.losses
+        assert "loss_gate" not in criterion.weight_dict
+
     def test_segmentation_losses_include_masks(self) -> None:
         mc = RFDETRSegNanoConfig(pretrain_weights=None, device="cpu")
         tc = SegmentationTrainConfig(dataset_dir="/tmp")

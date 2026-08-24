@@ -539,6 +539,11 @@ class ModelConfig(BaseConfig):
     wavelet_warmup_epochs: int = Field(default=3, ge=0)
     wavelet_min_protos_for_gate: int = Field(default=3, ge=1)
     wavelet_gate_topk: int = Field(default=300, ge=1)
+    wavelet_learnable_gate: bool = False
+    wavelet_gate_hidden: int = Field(default=128, ge=8)
+    wavelet_gate_topk_sims: int = Field(default=5, ge=1)
+    wavelet_gate_neg_threshold: float = Field(default=0.3, gt=0.0, lt=1.0)
+    wavelet_gate_pos_weight: float = Field(default=2.0, gt=0.0)
     mask_downsample_ratio: int = 4
     backbone_lora: bool = False
     freeze_encoder: bool = False
@@ -1061,6 +1066,7 @@ class TrainConfig(BaseConfig):
     lr_component_decay: float = 0.7
     drop_path: float = 0.0
     cls_loss_coef: float = 1.0
+    wavelet_gate_loss_coef: float = 1.0
     # Detection-vs-keypoint distinction is derived by callers via `include_keypoints`, not
     # stored on this field. See rfdetr.datasets.transforms.AlbumentationsWrapper.from_config
     # for the None/[]/[...] tri-state contract applied at the augmentation-pipeline boundary.

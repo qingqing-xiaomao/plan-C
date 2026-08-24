@@ -65,6 +65,12 @@ class BuilderArgs(Protocol):
     wavelet_warmup_epochs: int
     wavelet_min_protos_for_gate: int
     wavelet_gate_topk: int
+    wavelet_learnable_gate: bool
+    wavelet_gate_hidden: int
+    wavelet_gate_topk_sims: int
+    wavelet_gate_neg_threshold: float
+    wavelet_gate_pos_weight: float
+    wavelet_gate_loss_coef: float
     projector_scale: list[str]
     hidden_dim: int
     patch_size: int

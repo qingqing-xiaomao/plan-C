@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import math
 from pathlib import Path
@@ -120,6 +121,79 @@ def _reset_keypoint_gaussian_output_rows(module: nn.Module) -> None:
             final_layer.bias[4:7].zero_()
 
 
+class WaveletRefineBranch(nn.Module):
+    """Trainable residual refinement for the wavelet branch feature (identity init).
+
+    The wavelet feature is ``bilinear4x(P4) + WaveletRefineBranch(P4)``: the branch outputs a residual at the projector
+    level's resolution which is bilinearly upsampled to the stride-4 wavelet map and added.  The final ``conv2`` is
+    zero-initialized, so at initialization the wavelet feature is exactly the deterministic 4x bilinear upsampling of
+    the frozen path — the branch only starts shaping the feature once the dedicated gate loss flows (identity-init
+    precedent: the FGAE module and the bbox/keypoint heads).
+    """
+
+    def __init__(self, in_channels: int, hidden_channels: int) -> None:
+        """Initialize the residual refinement stack.
+
+        Args:
+            in_channels: Channel count of the projector level feeding the wavelet branch.
+            hidden_channels: Hidden channel count of the middle convolution.
+        """
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_channels, hidden_channels, kernel_size=3, padding=1)
+        self.conv2 = nn.Conv2d(hidden_channels, in_channels, kernel_size=3, padding=1)
+        nn.init.zeros_(self.conv2.weight)
+        nn.init.zeros_(cast(Tensor, self.conv2.bias))
+
+    def forward(self, x: Tensor) -> Tensor:
+        """Return the stride-4 residual to add to the bilinear base map.
+
+        Args:
+            x: Projector level feature map of shape ``(B, C, H, W)``.
+
+        Returns:
+            Residual of shape ``(B, C, 4H, 4W)``.
+        """
+        hidden = F.relu(self.conv1(x))
+        residual = self.conv2(hidden)
+        return F.interpolate(residual, scale_factor=4, mode="bilinear", align_corners=False)
+
+
+class WaveletGateNet(nn.Module):
+    """Learnable wavelet gate: maps (top-k prototype sims + raw logit) to a gate logit.
+
+    The gate value is ``sigmoid(fc2(...))`` in ``(0, 1)`` and is applied to the predicted-class logit as a detached
+    offset ``log(gate)``.  ``fc2`` is zero-initialized with bias ``3.0`` so the initial gate is ``sigmoid(3) ~ 0.95`` —
+    no suppression until the dedicated ``loss_gate`` starts training (mirrors the near-identity init of the
+    bbox/keypoint heads).
+    """
+
+    def __init__(self, input_dim: int, hidden_dim: int) -> None:
+        """Initialize the gate MLP.
+
+        Args:
+            input_dim: Number of gate features (``wavelet_gate_topk_sims + 1`` for the
+                raw predicted-class logit).
+            hidden_dim: Hidden dimension of the single hidden layer.
+        """
+        super().__init__()
+        self.fc1 = nn.Linear(input_dim, hidden_dim)
+        self.fc2 = nn.Linear(hidden_dim, 1)
+        nn.init.zeros_(self.fc2.weight)
+        nn.init.constant_(cast(Tensor, self.fc2.bias), 3.0)
+
+    def forward(self, features: Tensor) -> Tensor:
+        """Map gate features to a pre-sigmoid gate logit.
+
+        Args:
+            features: Gate features of shape ``(..., input_dim)``.
+
+        Returns:
+            Gate logits of shape ``(..., 1)``.
+        """
+        hidden = F.relu(self.fc1(features))
+        return cast(Tensor, self.fc2(hidden))
+
+
 class LWDETR(nn.Module):
     """This is the Group DETR v3 module that performs object detection."""
 
@@ -157,6 +231,11 @@ class LWDETR(nn.Module):
         wavelet_warmup_epochs: int = 3,
         wavelet_min_protos_for_gate: int = 3,
         wavelet_gate_topk: int = 300,
+        wavelet_learnable_gate: bool = False,
+        wavelet_gate_hidden: int = 128,
+        wavelet_gate_topk_sims: int = 5,
+        wavelet_gate_neg_threshold: float = 0.3,
+        wavelet_gate_pos_weight: float = 2.0,
     ) -> None:
         """Initializes the model.
 
@@ -207,6 +286,18 @@ class LWDETR(nn.Module):
                 during group_detr training only the ``topk`` most-confident of the
                 ``num_queries * group_detr`` queries are gated (the source of false alarms),
                 cutting the descriptor computation by roughly ``group_detr``.
+            wavelet_learnable_gate: If ``True`` (with ``use_wavelet_prototype``), replace the
+                fixed ``clamp(sim,0,1)**beta`` gate with a learned MLP gate fed by the
+                top-k prototype similarities + the raw predicted-class logit, and add a
+                trainable stride-4 ``WaveletRefineBranch`` as the wavelet feature source.
+                The gate is trained by the dedicated ``loss_gate`` in the criterion.
+            wavelet_gate_hidden: Hidden width of the ``WaveletGateNet`` MLP.
+            wavelet_gate_topk_sims: Number of top prototype similarities per predicted class
+                fed to the gate MLP.
+            wavelet_gate_neg_threshold: Raw foreground confidence above which an unmatched
+                query is treated as a false-alarm negative in ``loss_gate``.
+            wavelet_gate_pos_weight: BCE weight applied to matched (positive) queries in
+                ``loss_gate``, rebalancing the negative-heavy pool to protect recall.
         """
         super().__init__()
         self.num_queries = num_queries
@@ -318,6 +409,16 @@ class LWDETR(nn.Module):
         self.wavelet_warmup_epochs = wavelet_warmup_epochs
         self.wavelet_min_protos_for_gate = wavelet_min_protos_for_gate
         self.wavelet_gate_topk = wavelet_gate_topk
+        self.wavelet_learnable_gate = wavelet_learnable_gate
+        self.wavelet_gate_hidden = wavelet_gate_hidden
+        self.wavelet_gate_topk_sims = wavelet_gate_topk_sims
+        self.wavelet_gate_neg_threshold = wavelet_gate_neg_threshold
+        self.wavelet_gate_pos_weight = wavelet_gate_pos_weight
+        self.wavelet_refine: WaveletRefineBranch | None = None
+        self.wavelet_gate_net: WaveletGateNet | None = None
+        if use_wavelet_prototype and wavelet_learnable_gate:
+            self.wavelet_refine = WaveletRefineBranch(hidden_dim, max(16, hidden_dim // 2))
+            self.wavelet_gate_net = WaveletGateNet(wavelet_gate_topk_sims + 1, wavelet_gate_hidden)
         self._wavelet_library: WaveletPrototypeLibrary | None = None
         self._wavelet_warned = False
         # Default on so eval always gates; a training callback turns it off during warm-up.
@@ -527,36 +628,63 @@ class LWDETR(nn.Module):
         dtype = next(self.parameters()).dtype
         self._wavelet_library = library.to(device=device, dtype=dtype)
 
-    def _apply_wavelet_gate(self, outputs_class: Tensor, outputs_coord: Tensor, wavelet_feature: Tensor) -> Tensor:
-        """Apply the multiplicative wavelet gate to every decoder layer (detached).
+    def _apply_wavelet_gate(
+        self,
+        outputs_class: Tensor,
+        outputs_coord: Tensor,
+        wavelet_feature: Tensor,
+    ) -> tuple[Tensor, Tensor | None, Tensor | None]:
+        """Apply the wavelet gate to every decoder layer.
 
-        Skips entirely during the warm-up epochs (``_wavelet_gate_enabled`` off).  For each
-        decoder layer, the predicted box of every query is sampled on the stride-8 wavelet
-        feature, scored against the predicted class's prototypes, and the class logit is
-        adjusted by ``log(gate)``.  Only the descriptor/gate computation runs under ``no_grad``
-        (hard adjustment): the returned logits keep the linear head's gradient so the detection
-        head still trains on the adjusted scores.
+        Two modes:
+
+        - **Frozen** (``wavelet_learnable_gate=False``): the fixed multiplicative gate
+          ``clamp(sim,0,1)**beta`` applied as a detached ``log(gate)`` offset (previous
+          behavior).  Skips entirely during the warm-up epochs.
+        - **Learnable** (``wavelet_learnable_gate=True``): a :class:`WaveletGateNet` maps the
+          per-query top-k prototype similarities (from the differentiable
+          :meth:`WaveletPrototypeLibrary.sims`) plus the raw predicted-class logit to a gate in
+          ``(0,1)``.  The descriptor path runs with gradient during training so ``loss_gate``
+          back-propagates into :class:`WaveletRefineBranch`; the logit offset uses
+          ``gate.detach()`` so the detection CE never trains the gate.  The gate value is always
+          computed (so ``pred_gate`` exists and carries gradient); only the logit offset is
+          gated by the warm-up switch.
 
         Args:
             outputs_class: Decoder class logits of shape ``(L, B, Q, C)``.
             outputs_coord: Decoder box coordinates (normalized cxcywh) of shape ``(L, B, Q, 4)``.
-            wavelet_feature: Stride-8 wavelet branch feature map of shape ``(B, C, H, W)``.
+            wavelet_feature: Wavelet branch feature map of shape ``(B, C, H, W)``.
 
         Returns:
-            Gated class logits with the same shape as ``outputs_class``.
+            A tuple ``(gated, gates, valid)``: ``gated`` has the same shape as
+            ``outputs_class``; ``gates`` is ``(L, B, Q)`` per-query gate values in ``(0, 1]``
+            (``None`` in frozen mode); ``valid`` is a ``(L, B, Q)`` bool mask of the queries the
+            gate actually scored (``None`` in frozen mode).
         """
         from rfdetr.prototypes.wavelet import apply_gate_logits, batch_box_descriptors, multiplicative_gate
 
-        if not bool(self._wavelet_gate_enabled):
-            return outputs_class
+        learnable = self.wavelet_learnable_gate and self.wavelet_gate_net is not None
+        gate_enabled = bool(self._wavelet_gate_enabled)
+        if not learnable and not gate_enabled:
+            return outputs_class, None, None
         if self._wavelet_library is None:
             self._load_wavelet_library()
             if self._wavelet_library is None:
-                return outputs_class
+                return outputs_class, None, None
         library = self._wavelet_library
         gated: list[Tensor] = []
+        gates_all: list[Tensor] = []
+        valid_all: list[Tensor] = []
+        last_layer = outputs_class.shape[0] - 1
         for layer in range(outputs_class.shape[0]):
             logits_layer = outputs_class[layer]
+            if learnable and layer != last_layer:
+                # In learnable mode gate only the final decoder layer (the one that becomes
+                # detections): intermediate-layer boxes are noisy, and retaining a descriptor
+                # autograd graph per layer is what OOMs an 11GB GPU. Aux losses keep training
+                # those layers on the ungated logits.
+                gated.append(logits_layer)
+                continue
             boxes_layer = outputs_coord[layer]
             class_ids = logits_layer.detach().argmax(dim=-1)  # (B, Q)
             # Gate only the top-K most-confident queries per image — the predictions that would
@@ -568,24 +696,67 @@ class LWDETR(nn.Module):
             top_idx = torch.topk(logits_layer.max(dim=-1).values, topk, dim=-1).indices  # (B, topk)
             boxes_top = boxes_layer.gather(1, top_idx.unsqueeze(-1).expand(-1, -1, 4))
             class_ids_top = class_ids.gather(1, top_idx)
-            with torch.no_grad():
+            grad_ctx: Any = torch.no_grad() if not (learnable and self.training) else contextlib.nullcontext()
+            with grad_ctx:
                 descriptors = batch_box_descriptors(wavelet_feature, boxes_top, self.wavelet_roi_size)
-                sim = library.score(descriptors, class_ids_top)
-                gates_top = multiplicative_gate(sim, self.wavelet_gate_beta, self.wavelet_gate_min)
-                gates_top = gates_top.to(device=logits_layer.device, dtype=logits_layer.dtype)
-                # Per-class maturity guard: classes below the minimum prototype count are not
-                # gated (gate forced to 1.0), matching the "counts > 3 before gating" intent.
-                below_min = library.counts.to(class_ids_top.device)[class_ids_top.clamp(0, library.counts.numel() - 1)]
-                below_min = below_min < self.wavelet_min_protos_for_gate
-                gates_top = torch.where(below_min, torch.ones_like(gates_top), gates_top)
-            # Scatter the top-K gates back into a full per-query gate tensor (1.0 elsewhere is
-            # a no-op in log space).
-            full_gates = torch.ones_like(class_ids, dtype=gates_top.dtype, device=gates_top.device)
-            full_gates.scatter_(1, top_idx, gates_top)
-            # Applied OUTSIDE no_grad so the logits path stays differentiable (the gate itself
-            # is detached; only the logit column offset is a hard, non-differentiable shift).
-            gated.append(apply_gate_logits(logits_layer, class_ids, full_gates))
-        return torch.stack(gated, dim=0)
+                if learnable:
+                    assert self.wavelet_gate_net is not None
+                    gate_net = self.wavelet_gate_net
+                    # Per-class prototype similarities (differentiable w.r.t. descriptors), the
+                    # predicted class row's top-k similarities (padded -inf -> 0), concat the
+                    # raw predicted-class logit (detached so the gate loss never perturbs the
+                    # linear head), then gate = sigmoid(MLP(...)) in (0,1).
+                    all_sims = library.sims(descriptors)  # (B, topk, C, max_protos)
+                    ids = class_ids_top.clamp(0, library.num_classes - 1)
+                    class_sims = all_sims.gather(
+                        2, ids[:, :, None, None].expand(-1, -1, -1, library.max_prototypes_per_class)
+                    ).squeeze(2)  # (B, topk, max_protos)
+                    n_sims = min(self.wavelet_gate_topk_sims, library.max_prototypes_per_class)
+                    topk_sims = torch.topk(class_sims, n_sims, dim=-1).values  # (B, topk, n_sims)
+                    topk_sims = torch.nan_to_num(topk_sims, nan=0.0, posinf=0.0, neginf=0.0)
+                    raw_logit = logits_layer.detach().gather(-1, class_ids_top.unsqueeze(-1)).squeeze(-1)
+                    gate_features = torch.cat([topk_sims, raw_logit.unsqueeze(-1)], dim=-1)
+                    gate_logits = gate_net(gate_features).squeeze(-1)  # (B, topk)
+                    gates_top = torch.sigmoid(gate_logits).clamp(min=self.wavelet_gate_min)
+                    gates_top = gates_top.to(device=logits_layer.device, dtype=logits_layer.dtype)
+                    # Per-class maturity guard: classes below the minimum prototype count are not
+                    # gated (gate forced to 1.0), matching the "counts > 3 before gating" intent.
+                    below_min = library.counts.to(ids.device)[ids]
+                    below_min = below_min < self.wavelet_min_protos_for_gate
+                    gates_top = torch.where(below_min, torch.ones_like(gates_top), gates_top)
+                    valid_layer = torch.zeros_like(class_ids, dtype=torch.bool)
+                    valid_layer.scatter_(1, top_idx, torch.ones_like(top_idx, dtype=torch.bool))
+                    # Non-detached per-query gate values for ``pred_gate`` (loss_gate gradient),
+                    # scattered out-of-place so autograd tracks ``gates_top``.
+                    full_gates = torch.ones_like(class_ids, dtype=gates_top.dtype, device=gates_top.device)
+                    full_gates = full_gates.scatter(1, top_idx, gates_top)
+                    gates_all.append(full_gates)
+                    valid_all.append(valid_layer)
+                else:
+                    sim = library.score(descriptors, class_ids_top)
+                    gates_top = multiplicative_gate(sim, self.wavelet_gate_beta, self.wavelet_gate_min)
+                    gates_top = gates_top.to(device=logits_layer.device, dtype=logits_layer.dtype)
+                    # Per-class maturity guard: classes below the minimum prototype count are not
+                    # gated (gate forced to 1.0), matching the "counts > 3 before gating" intent.
+                    below_min = library.counts.to(class_ids_top.device)[
+                        class_ids_top.clamp(0, library.counts.numel() - 1)
+                    ]
+                    below_min = below_min < self.wavelet_min_protos_for_gate
+                    gates_top = torch.where(below_min, torch.ones_like(gates_top), gates_top)
+                    # Scatter the top-K gates back into a full per-query gate tensor (1.0 elsewhere
+                    # is a no-op in log space).
+                    full_gates = torch.ones_like(class_ids, dtype=gates_top.dtype, device=gates_top.device)
+                    full_gates.scatter_(1, top_idx, gates_top)
+            # Applied OUTSIDE the grad ctx so the logits path stays differentiable (the gate is
+            # detached; only the logit column offset is a hard, non-differentiable shift). In
+            # learnable mode during warm-up the gate value is computed but the offset is skipped.
+            if learnable and not gate_enabled:
+                gated.append(logits_layer)
+            else:
+                gated.append(apply_gate_logits(logits_layer, class_ids, full_gates.detach()))
+        gates = torch.stack(gates_all, dim=0) if gates_all else None
+        valid = torch.stack(valid_all, dim=0) if valid_all else None
+        return torch.stack(gated, dim=0), gates, valid
 
     @staticmethod
     def _create_kp_active_mask(num_keypoints_per_class: list[int]) -> Tensor:
@@ -816,11 +987,22 @@ class LWDETR(nn.Module):
             samples = nested_tensor_from_tensor_list(samples)
         features, poss, cross_attn_features = self.backbone(samples)
 
-        # Wavelet-prototype branch: a deterministic stride-8 map derived from the decoder's
-        # first projector level (P4 for Nano) via 2x bilinear upsampling. It feeds only the
+        # Wavelet-prototype branch: a map derived from the decoder's first projector level
+        # (P4 for Nano) — 2x bilinear (stride-8) in the frozen gate, or a 4x bilinear base plus
+        # a trainable residual refinement (stride-4) in the learnable gate. It feeds only the
         # wavelet library/gate below — never the decoder cross-attention.
         if self.use_wavelet_prototype:
-            wavelet_feature = F.interpolate(features[0].tensors, scale_factor=2, mode="bilinear", align_corners=False)
+            if self.wavelet_refine is not None:
+                # Detach the projector level so the gate loss only trains the refinement branch
+                # (never the decoder's P4 features) and the stride-4 base stays out of the
+                # autograd graph (saves GPU memory during backward).
+                source = features[0].tensors.detach()
+                base = F.interpolate(source, scale_factor=4, mode="bilinear", align_corners=False)
+                wavelet_feature = base + self.wavelet_refine(source)
+            else:
+                wavelet_feature = F.interpolate(
+                    features[0].tensors, scale_factor=2, mode="bilinear", align_corners=False
+                )
             if self.training and targets is not None:
                 self._update_wavelet_library(wavelet_feature, targets)
         else:
@@ -911,13 +1093,30 @@ class LWDETR(nn.Module):
                 if not use_prototype_classifier:
                     outputs_class = outputs_class + self._aggregate_keypoint_class_logits(outputs_keypoints)
 
+            pred_gate: Tensor | None = None
+            pred_gate_valid: Tensor | None = None
+            raw_class = outputs_class
             if self.use_wavelet_prototype and wavelet_feature is not None:
-                outputs_class = self._apply_wavelet_gate(outputs_class, outputs_coord, wavelet_feature)
+                outputs_class, pred_gate, pred_gate_valid = self._apply_wavelet_gate(
+                    outputs_class, outputs_coord, wavelet_feature
+                )
 
             if self.segmentation_head is not None:
                 outputs_masks = seg_head_fwd(features[0].tensors, hs, cast(tuple[int, int], samples.tensors.shape[-2:]))
 
             out = {"pred_logits": outputs_class[-1], "pred_boxes": outputs_coord[-1]}
+            if self.wavelet_learnable_gate:
+                # Pre-gate logits (the Hungarian matcher matches on these so the gate cannot
+                # pull true positives out of the matching) and per-query gate values for the
+                # dedicated ``loss_gate``.
+                out["pred_logits_raw"] = raw_class[-1]
+                if pred_gate is not None and pred_gate_valid is not None:
+                    out["pred_gate"] = pred_gate[-1]
+                    out["pred_gate_valid"] = pred_gate_valid[-1]
+                else:
+                    logits_last = outputs_class[-1]
+                    out["pred_gate"] = logits_last.new_ones(logits_last.shape[:2])
+                    out["pred_gate_valid"] = logits_last.new_zeros(logits_last.shape[:2], dtype=torch.bool)
             if self.segmentation_head is not None:
                 out["pred_masks"] = outputs_masks[-1]
             if outputs_keypoints is not None:
@@ -928,6 +1127,7 @@ class LWDETR(nn.Module):
                     outputs_coord,
                     outputs_masks if self.segmentation_head is not None else None,
                     outputs_keypoints,
+                    raw_class if self.wavelet_learnable_gate else None,
                 )
 
         if self.two_stage:
@@ -1068,6 +1268,7 @@ class LWDETR(nn.Module):
         outputs_coord: Tensor,
         outputs_masks: list[Tensor] | list[dict[str, Tensor]] | None,
         outputs_keypoints: Tensor | None = None,
+        outputs_class_raw: Tensor | None = None,
     ) -> list[dict[str, Any]]:
         # this is a workaround to make torchscript happy, as torchscript
         # doesn't support dictionary with non-homogeneous values, such
@@ -1080,6 +1281,9 @@ class LWDETR(nn.Module):
         if outputs_keypoints is not None:
             names.append("pred_keypoints")
             values.append(outputs_keypoints[:-1])
+        if outputs_class_raw is not None:
+            names.append("pred_logits_raw")
+            values.append(outputs_class_raw[:-1])
         return [{name: value for name, value in zip(names, layer_values)} for layer_values in zip(*values)]
 
     def _get_backbone_encoder_layers(self) -> nn.ModuleList | None:
@@ -1220,6 +1424,11 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         wavelet_warmup_epochs=getattr(args, "wavelet_warmup_epochs", 3),
         wavelet_min_protos_for_gate=getattr(args, "wavelet_min_protos_for_gate", 3),
         wavelet_gate_topk=getattr(args, "wavelet_gate_topk", 300),
+        wavelet_learnable_gate=getattr(args, "wavelet_learnable_gate", False),
+        wavelet_gate_hidden=getattr(args, "wavelet_gate_hidden", 128),
+        wavelet_gate_topk_sims=getattr(args, "wavelet_gate_topk_sims", 5),
+        wavelet_gate_neg_threshold=getattr(args, "wavelet_gate_neg_threshold", 0.3),
+        wavelet_gate_pos_weight=getattr(args, "wavelet_gate_pos_weight", 2.0),
     )
     return model
 
@@ -1248,11 +1457,22 @@ def build_criterion_and_postprocessors(args: "BuilderArgs") -> tuple[SetCriterio
             aux_weight_dict.update({k + "_enc": v for k, v in weight_dict.items()})
         weight_dict.update(aux_weight_dict)
 
+    # The learnable-gate loss is supervised only on the final decoder layer (early-layer
+    # boxes are noisy), so its weight is added after the aux/enc expansion and never gets
+    # per-layer siblings.
+    use_learnable_gate = getattr(args, "use_wavelet_prototype", False) and getattr(
+        args, "wavelet_learnable_gate", False
+    )
+    if use_learnable_gate:
+        weight_dict["loss_gate"] = getattr(args, "wavelet_gate_loss_coef", 1.0)
+
     losses = ["labels", "boxes", "cardinality"]
     if args.segmentation_head:
         losses.append("masks")
     if has_keypoints:
         losses.append("keypoints")
+    if use_learnable_gate:
+        losses.append("gate")
 
     sum_group_losses = getattr(args, "sum_group_losses", False)
     if args.segmentation_head:
@@ -1269,6 +1489,8 @@ def build_criterion_and_postprocessors(args: "BuilderArgs") -> tuple[SetCriterio
             ia_bce_loss=args.ia_bce_loss,
             mask_point_sample_ratio=args.mask_point_sample_ratio,
             num_keypoints_per_class=getattr(args, "num_keypoints_per_class", []),
+            wavelet_gate_neg_threshold=getattr(args, "wavelet_gate_neg_threshold", 0.3),
+            wavelet_gate_pos_weight=getattr(args, "wavelet_gate_pos_weight", 2.0),
         )
     else:
         criterion = SetCriterion(
@@ -1283,6 +1505,8 @@ def build_criterion_and_postprocessors(args: "BuilderArgs") -> tuple[SetCriterio
             use_position_supervised_loss=args.use_position_supervised_loss,
             ia_bce_loss=args.ia_bce_loss,
             num_keypoints_per_class=getattr(args, "num_keypoints_per_class", []),
+            wavelet_gate_neg_threshold=getattr(args, "wavelet_gate_neg_threshold", 0.3),
+            wavelet_gate_pos_weight=getattr(args, "wavelet_gate_pos_weight", 2.0),
         )
     criterion.to(device)
     postprocess = PostProcess(

@@ -243,3 +243,43 @@ class TestWaveletPrototypeLibrary:
         lib = WaveletPrototypeLibrary(num_classes=1, descriptor_dim=4)
         lib.update_from_descriptors(F.normalize(torch.randn(4), dim=-1)[None], torch.tensor([0]))
         assert not lib.prototypes.requires_grad
+
+
+class TestSims:
+    """The differentiable per-class similarity matrix consumed by the learnable gate."""
+
+    def test_shape_and_padding(self) -> None:
+        lib = WaveletPrototypeLibrary(num_classes=3, descriptor_dim=8, max_prototypes_per_class=4)
+        lib.prototypes[0, 0] = F.normalize(torch.randn(8), dim=-1)
+        lib.counts[0] = 1
+        desc = F.normalize(torch.randn(2, 8), dim=-1)
+        out = lib.sims(desc)
+        assert out.shape == (2, 3, 4)
+        # Padded slots of every class are -inf so an all-zero pad cannot outscore a real negative.
+        assert torch.isinf(out[..., 2]).all()
+        assert torch.isinf(out[..., 3]).all()
+        # The single real prototype slot is finite and the cosine sim is in [-1, 1].
+        assert torch.isfinite(out[0, 0, 0])
+        assert -1.0 <= out[0, 0, 0].item() <= 1.0
+
+    def test_differentiable_wrt_descriptors(self) -> None:
+        lib = WaveletPrototypeLibrary(num_classes=1, descriptor_dim=8, max_prototypes_per_class=2)
+        lib.prototypes[0, 0] = F.normalize(torch.randn(8), dim=-1)
+        lib.counts[0] = 1
+        raw = torch.randn(1, 8, requires_grad=True)
+        desc = F.normalize(raw, dim=-1)
+        out = lib.sims(desc)
+        assert out.requires_grad
+        out.sum().backward()
+        assert raw.grad is not None
+        assert torch.isfinite(raw.grad).all()
+
+    def test_score_equals_max_of_sims(self) -> None:
+        lib = WaveletPrototypeLibrary(num_classes=2, descriptor_dim=8, max_prototypes_per_class=3)
+        lib.prototypes[0, 0] = F.normalize(torch.randn(8), dim=-1)
+        lib.prototypes[0, 1] = F.normalize(torch.randn(8), dim=-1)
+        lib.counts[0] = 2
+        desc = F.normalize(torch.randn(4, 8), dim=-1)
+        class_ids = torch.zeros(4, dtype=torch.long)
+        expected = lib.sims(desc).max(dim=-1).values[:, 0]
+        assert torch.allclose(lib.score(desc, class_ids), expected)

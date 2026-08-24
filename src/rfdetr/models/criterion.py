@@ -182,6 +182,8 @@ class SetCriterion(nn.Module):
         ia_bce_loss: bool = False,
         mask_point_sample_ratio: int = 16,
         num_keypoints_per_class: list[int] | None = None,
+        wavelet_gate_neg_threshold: float = 0.3,
+        wavelet_gate_pos_weight: float = 2.0,
     ) -> None:
         """Create the criterion.
 
@@ -192,6 +194,10 @@ class SetCriterion(nn.Module):
             losses: list of all the losses to be applied. See get_loss for list of available losses.
             focal_alpha: alpha in Focal Loss
             group_detr: Number of groups to speed detr training. Default is 1.
+            wavelet_gate_neg_threshold: Raw foreground confidence above which an unmatched
+                query is treated as a false-alarm negative in ``loss_gate``.
+            wavelet_gate_pos_weight: BCE weight applied to matched (positive) queries in
+                ``loss_gate``, rebalancing the negative-heavy pool to protect recall.
         """
         super().__init__()
         self.num_classes = num_classes
@@ -206,6 +212,8 @@ class SetCriterion(nn.Module):
         self.ia_bce_loss = ia_bce_loss
         self.mask_point_sample_ratio = mask_point_sample_ratio
         self.num_keypoints_per_class = num_keypoints_per_class or []
+        self.wavelet_gate_neg_threshold = wavelet_gate_neg_threshold
+        self.wavelet_gate_pos_weight = wavelet_gate_pos_weight
 
     @staticmethod
     def _output_device(outputs: dict[str, Any]) -> torch.device:
@@ -447,6 +455,64 @@ class SetCriterion(nn.Module):
         losses = {"cardinality_error": card_err}
         return losses
 
+    def loss_gate(
+        self,
+        outputs: dict[str, Any],
+        targets: list[dict[str, Tensor]],
+        indices: list[tuple[Tensor, Tensor]],
+        num_boxes: Tensor,
+    ) -> dict[str, Tensor]:
+        """BCE supervision for the learnable wavelet gate.
+
+        Matched queries are pushed toward ``gate=1`` (keep the detection) and confident
+        unmatched foreground queries toward ``gate=0`` (suppress the false alarm).  Only
+        queries the gate actually scored (``pred_gate_valid``) participate; the raw
+        (pre-gate) logits are detached and used to mine the false-alarm negatives.  The
+        loss is normalized by ``num_boxes`` per the ``weight_dict`` convention, and
+        ``wavelet_gate_pos_weight`` rebalances the negative-heavy pool to protect recall.
+
+        Args:
+            outputs: Model outputs containing ``pred_gate`` ``(B, Q)`` in ``(0, 1]``,
+                ``pred_gate_valid`` ``(B, Q)`` bool, and ``pred_logits_raw`` ``(B, Q, C)``.
+            targets: Per-image target dicts (unused beyond matching consistency).
+            indices: Per-image ``(src_idx, tgt_idx)`` matched query indices.
+            num_boxes: Box-count normalizer.
+
+        Returns:
+            ``{"loss_gate": <scalar>}`` — a connected zero when no query is selected.
+        """
+        gate = outputs["pred_gate"]
+        valid = outputs["pred_gate_valid"]
+        raw = outputs["pred_logits_raw"].detach()
+        class_ids = raw.argmax(dim=-1)
+        pred_conf = raw.sigmoid().gather(-1, class_ids.unsqueeze(-1)).squeeze(-1)
+        is_fg = class_ids < (self.num_classes - 1)
+
+        matched = torch.zeros_like(gate, dtype=torch.bool)
+        for b, (src, _tgt) in enumerate(indices):
+            matched[b, src.to(device=matched.device)] = True
+
+        pos = valid & matched
+        neg = valid & (~matched) & is_fg & (pred_conf > self.wavelet_gate_neg_threshold)
+        selected = pos | neg
+        if not bool(selected.any()):
+            # Connected zero (keeps DDP all-reduce well-formed) with no gate gradient.
+            return {"loss_gate": gate.sum() * 0.0}
+
+        target = torch.zeros_like(gate, dtype=gate.dtype)
+        target[pos] = 1.0
+        pos_weight = torch.as_tensor(self.wavelet_gate_pos_weight, dtype=gate.dtype, device=gate.device)
+        weight = torch.where(pos, pos_weight, torch.ones_like(gate))
+        # Manual BCE in fp32: ``F.binary_cross_entropy`` is not autocast-safe (training runs under
+        # bf16 AMP), so compute it with stable log ops on fp32 tensors (mirrors the focal-loss
+        # manual formulation used elsewhere in this module).
+        gate_f = gate[selected].to(torch.float32)
+        target_f = target[selected].to(torch.float32)
+        eps = torch.finfo(torch.float32).eps
+        bce = -(target_f * torch.log(gate_f + eps) + (1.0 - target_f) * torch.log(1.0 - gate_f + eps))
+        loss = (bce * weight[selected].to(torch.float32)).sum() / num_boxes
+        return {"loss_gate": loss}
+
     def loss_boxes(
         self,
         outputs: dict[str, Any],
@@ -647,9 +713,29 @@ class SetCriterion(nn.Module):
             "boxes": self.loss_boxes,
             "masks": self.loss_masks,
             "keypoints": self.loss_keypoints,
+            "gate": self.loss_gate,
         }
         assert loss in loss_map, f"do you really want to compute {loss} loss?"
         return loss_map[loss](outputs, targets, indices, num_boxes, **kwargs)
+
+    @staticmethod
+    def _matcher_inputs(outputs: dict[str, Any]) -> dict[str, Any]:
+        """Return the dict the Hungarian matcher should score.
+
+        When the model emits pre-gate ``pred_logits_raw`` (learnable-gate mode), the matcher
+        matches on those raw logits so an over-suppressed true positive cannot drop out of the
+        matching, get re-mined as a false-alarm negative, and be trained to extinction.
+        Otherwise the dict is returned unchanged.
+
+        Args:
+            outputs: Model output dictionary.
+
+        Returns:
+            A shallow copy with ``pred_logits`` swapped for ``pred_logits_raw`` when present.
+        """
+        if "pred_logits_raw" in outputs:
+            return {**outputs, "pred_logits": outputs["pred_logits_raw"]}
+        return outputs
 
     def forward(
         self,
@@ -711,7 +797,7 @@ class SetCriterion(nn.Module):
         outputs_without_aux = {k: v for k, v in outputs.items() if k != "aux_outputs"}
 
         # Retrieve the matching between the outputs of the last layer and the targets
-        indices = self.matcher(outputs_without_aux, targets, group_detr=group_detr)
+        indices = self.matcher(self._matcher_inputs(outputs_without_aux), targets, group_detr=group_detr)
 
         if num_boxes is None:
             num_boxes = self.num_boxes_for_targets(outputs, targets)
@@ -728,8 +814,11 @@ class SetCriterion(nn.Module):
         # In case of auxiliary losses, we repeat this process with the output of each intermediate layer.
         if "aux_outputs" in outputs:
             for i, aux_outputs in enumerate(outputs["aux_outputs"]):
-                indices = self.matcher(aux_outputs, targets, group_detr=group_detr)
+                indices = self.matcher(self._matcher_inputs(aux_outputs), targets, group_detr=group_detr)
                 for loss in self.losses:
+                    if loss == "gate":
+                        # The gate loss is supervised only on the final decoder layer.
+                        continue
                     kwargs = {}
                     if loss == "labels":
                         # Logging is enabled only for the last layer
@@ -740,8 +829,11 @@ class SetCriterion(nn.Module):
 
         if "enc_outputs" in outputs:
             enc_outputs = outputs["enc_outputs"]
-            indices = self.matcher(enc_outputs, targets, group_detr=group_detr)
+            indices = self.matcher(self._matcher_inputs(enc_outputs), targets, group_detr=group_detr)
             for loss in self.losses:
+                if loss == "gate":
+                    # The gate loss is supervised only on the final decoder layer.
+                    continue
                 kwargs = {}
                 if loss == "labels":
                     # Logging is enabled only for the last layer

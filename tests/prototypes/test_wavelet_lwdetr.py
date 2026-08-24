@@ -19,6 +19,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import torch
+import torch.nn.functional as F  # noqa: N812
 
 from rfdetr.models.lwdetr import LWDETR
 from rfdetr.prototypes.wavelet import WaveletPrototypeLibrary
@@ -336,3 +337,86 @@ class TestSaveCallback:
         callback = WaveletPrototypeSaveCallback(output_dir=str(tmp_path))
         callback.on_train_end(trainer, module)
         assert not (tmp_path / "wavelet_prototypes.pt").exists()
+
+
+class TestLearnableGate:
+    """The learnable gate: stride-4 refine branch, MLP gate, and pred_gate/raw emission."""
+
+    def test_modules_created_only_when_flag_on(self) -> None:
+        off, _ = _make_model(use_wavelet_prototype=True)
+        assert off.wavelet_refine is None
+        assert off.wavelet_gate_net is None
+        on, _ = _make_model(use_wavelet_prototype=True, wavelet_learnable_gate=True, wavelet_gate_hidden=16)
+        assert on.wavelet_refine is not None
+        assert on.wavelet_gate_net is not None
+
+    def test_state_dict_includes_new_params_when_flag_on(self) -> None:
+        on, _ = _make_model(use_wavelet_prototype=True, wavelet_learnable_gate=True, wavelet_gate_hidden=16)
+        keys = on.state_dict().keys()
+        assert any(k.startswith("wavelet_refine.") for k in keys)
+        assert any(k.startswith("wavelet_gate_net.") for k in keys)
+        on.load_state_dict(on.state_dict(), strict=True)
+        off, _ = _make_model(use_wavelet_prototype=True)
+        assert not any("wavelet_refine." in k or "wavelet_gate_net." in k for k in off.state_dict())
+
+    def test_refine_branch_starts_identity(self) -> None:
+        model, _ = _make_model(use_wavelet_prototype=True, wavelet_learnable_gate=True, wavelet_gate_hidden=16)
+        feat = model.backbone.return_value[0][0].tensors
+        base = F.interpolate(feat, scale_factor=4, mode="bilinear", align_corners=False)
+        wavelet_feature = base + model.wavelet_refine(feat)
+        assert torch.allclose(wavelet_feature, base, atol=1e-6)
+
+    def test_forward_emits_gate_and_raw(self) -> None:
+        model, _ = _make_model(
+            use_wavelet_prototype=True,
+            wavelet_learnable_gate=True,
+            wavelet_min_protos_for_gate=1,
+            wavelet_gate_hidden=16,
+        )
+        model.train()
+        outputs = model(torch.ones(2, 3, 8, 8), _make_targets())
+        assert outputs["pred_logits_raw"].shape == (2, 2, 3)
+        assert outputs["pred_gate"].shape == (2, 2)
+        assert outputs["pred_gate_valid"].shape == (2, 2)
+        # Init gate is sigmoid(3) ~ 0.95 (fc2 zero, bias 3.0) so suppression is negligible.
+        assert bool((outputs["pred_gate"] > 0.5).all())
+        assert bool((outputs["pred_gate"] <= 1.0).all())
+
+    def test_no_gate_outputs_without_flag(self) -> None:
+        model, _ = _make_model(use_wavelet_prototype=True)
+        model.train()
+        outputs = model(torch.ones(2, 3, 8, 8), _make_targets())
+        assert "pred_gate" not in outputs
+        assert "pred_logits_raw" not in outputs
+
+    def test_gate_gradient_reaches_refine_and_net_only(self) -> None:
+        model, _ = _make_model(
+            use_wavelet_prototype=True,
+            wavelet_learnable_gate=True,
+            wavelet_min_protos_for_gate=1,
+            wavelet_gate_hidden=16,
+        )
+        model.train()
+        outputs = model(torch.ones(2, 3, 8, 8), _make_targets())
+        outputs["pred_gate"].square().mean().backward()
+        # Gradient flows into the refine branch and the gate MLP via the differentiable sims.
+        assert model.wavelet_refine.conv1.weight.grad is not None
+        assert torch.isfinite(model.wavelet_refine.conv1.weight.grad).all()
+        assert model.wavelet_gate_net.fc1.weight.grad is not None
+        # The detached logit offset must not back-propagate into the class head from pred_gate.
+        assert model.class_embed.weight.grad is None
+
+    def test_detection_loss_reaches_class_head(self) -> None:
+        hs = torch.randn(_NUM_DECODER_LAYERS, 2, 2, 8, requires_grad=True)
+        model, _ = _make_model(
+            use_wavelet_prototype=True,
+            wavelet_learnable_gate=True,
+            wavelet_min_protos_for_gate=1,
+            wavelet_gate_hidden=16,
+            hs=hs,
+        )
+        model.train()
+        outputs = model(torch.ones(2, 3, 8, 8), _make_targets())
+        # The gated logits must stay differentiable into the class head.
+        outputs["pred_logits"].square().mean().backward()
+        assert model.class_embed.weight.grad is not None

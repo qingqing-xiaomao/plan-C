@@ -72,6 +72,34 @@ def main() -> None:
     )
     parser.add_argument("--wavelet_gate_beta", type=float, default=4.0, help="Multiplicative gate exponent.")
     parser.add_argument("--wavelet_warmup_epochs", type=int, default=3, help="Epochs before the gate turns on.")
+    parser.add_argument(
+        "--wavelet_learnable_gate",
+        action="store_true",
+        help="Enable the learnable wavelet gate: a trainable stride-4 refinement branch plus an "
+        "MLP gate trained by the dedicated loss_gate (requires --use_wavelet_prototype).",
+    )
+    parser.add_argument("--wavelet_gate_hidden", type=int, default=128, help="WaveletGateNet hidden width.")
+    parser.add_argument(
+        "--wavelet_gate_topk_sims",
+        type=int,
+        default=5,
+        help="Top prototype similarities per predicted class fed to the gate MLP.",
+    )
+    parser.add_argument(
+        "--wavelet_gate_neg_threshold",
+        type=float,
+        default=0.3,
+        help="Raw foreground confidence above which an unmatched query is a false-alarm negative.",
+    )
+    parser.add_argument(
+        "--wavelet_gate_pos_weight",
+        type=float,
+        default=2.0,
+        help="BCE weight applied to matched (positive) queries in loss_gate.",
+    )
+    parser.add_argument(
+        "--wavelet_gate_loss_coef", type=float, default=1.0, help="Weight of loss_gate in the total loss."
+    )
     args = parser.parse_args()
 
     # Fail fast if the user-uploaded weights are not in place yet — never download
@@ -90,6 +118,11 @@ def main() -> None:
         use_wavelet_prototype=args.use_wavelet_prototype,
         wavelet_gate_beta=args.wavelet_gate_beta,
         wavelet_warmup_epochs=args.wavelet_warmup_epochs,
+        wavelet_learnable_gate=args.wavelet_learnable_gate,
+        wavelet_gate_hidden=args.wavelet_gate_hidden,
+        wavelet_gate_topk_sims=args.wavelet_gate_topk_sims,
+        wavelet_gate_neg_threshold=args.wavelet_gate_neg_threshold,
+        wavelet_gate_pos_weight=args.wavelet_gate_pos_weight,
     )
     variant.model_config.model_name = type(variant).__name__
 
@@ -105,6 +138,7 @@ def main() -> None:
         compute_train_metrics=True,
         compute_val_loss=True,
         checkpoint_interval=args.checkpoint_interval,
+        wavelet_gate_loss_coef=args.wavelet_gate_loss_coef,
     )
 
     trainer_kwargs = {}
